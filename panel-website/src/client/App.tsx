@@ -3,7 +3,7 @@ import Management from "./Management.js";
 
 type User = { id: string; username: string; displayName: string };
 type AuthState = { authenticated: boolean; isAdmin: boolean; role?: "owner" | "admin" | null; user?: User };
-type Section = "overview" | "activity" | "customers" | "servers" | "team";
+type Section = "overview" | "activity" | "customers" | "servers" | "team" | "manager";
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
@@ -112,6 +112,7 @@ export default function App() {
         <button className={`nav-item ${section === "activity" ? "active" : ""}`} onClick={() => setSection("activity")} title="Activity" aria-current={section === "activity" ? "page" : undefined}><span className="nav-glyph">⌁</span><span className="nav-label">Activity</span></button>
         <button className={`nav-item ${section === "customers" ? "active" : ""}`} onClick={() => setSection("customers")} title="Customers" aria-current={section === "customers" ? "page" : undefined}><span className="nav-glyph">♙</span><span className="nav-label">Customers</span></button>
         <button className={`nav-item ${section === "servers" ? "active" : ""}`} onClick={() => setSection("servers")} title="Servers" aria-current={section === "servers" ? "page" : undefined}><span className="nav-glyph">◈</span><span className="nav-label">Servers</span></button>
+        {auth.role === "owner" && <button className={`nav-item manager-nav-item ${section === "manager" ? "active" : ""}`} onClick={() => setSection("manager")} title="Manager limits" aria-current={section === "manager" ? "page" : undefined}><span className="nav-glyph">⌁</span><span className="nav-label">MANAGER</span></button>}
         {auth.role === "owner" && <button className={`nav-item ${section === "team" ? "active" : ""}`} onClick={() => setSection("team")} title="Admin accounts" aria-current={section === "team" ? "page" : undefined}><span className="nav-glyph">♧</span><span className="nav-label">Admin accounts</span></button>}
         <div className="sidebar-bottom">
           <div className="secure-card"><div className="secure-icon">◈</div><strong>{auth.role === "owner" ? "Owner controls active" : "Admin controls active"}</strong><span>Server and customer rules are enforced by the API.</span></div>
@@ -124,11 +125,12 @@ export default function App() {
         <button className={`mobile-nav-item ${section === "activity" ? "active" : ""}`} onClick={() => setSection("activity")} aria-current={section === "activity" ? "page" : undefined}><span className="nav-glyph">⌁</span><span>Activity</span></button>
         <button className={`mobile-nav-item ${section === "customers" ? "active" : ""}`} onClick={() => setSection("customers")} aria-current={section === "customers" ? "page" : undefined}><span className="nav-glyph">♙</span><span>Customers</span></button>
         <button className={`mobile-nav-item ${section === "servers" ? "active" : ""}`} onClick={() => setSection("servers")} aria-current={section === "servers" ? "page" : undefined}><span className="nav-glyph">◈</span><span>Servers</span></button>
+        {auth.role === "owner" && <button className={`mobile-nav-item ${section === "manager" ? "active" : ""}`} onClick={() => setSection("manager")} aria-current={section === "manager" ? "page" : undefined}><span className="nav-glyph">⌁</span><span>Manager</span></button>}
         {auth.role === "owner" && <button className={`mobile-nav-item ${section === "team" ? "active" : ""}`} onClick={() => setSection("team")} aria-current={section === "team" ? "page" : undefined}><span className="nav-glyph">♧</span><span>Accounts</span></button>}
       </nav>
 
       <main className="main-content">
-        <header className="topbar"><div className="breadcrumb"><span>{auth.role === "owner" ? "Owner panel" : "Admin panel"}</span><b>/</b><strong>{section === "overview" ? "Overview" : section === "activity" ? "Activity" : section === "customers" ? "Customers" : section === "servers" ? "Servers" : "Admin accounts"}</strong></div><div className="topbar-right"><span className="environment-pill"><i />CONTROL PLANE</span><button type="button" className="topbar-logout" onClick={() => void logout()}>Sign out</button></div></header>
+        <header className="topbar"><div className="breadcrumb"><span>{auth.role === "owner" ? "Owner panel" : "Admin panel"}</span><b>/</b><strong>{section === "overview" ? "Overview" : section === "activity" ? "Activity" : section === "customers" ? "Customers" : section === "servers" ? "Servers" : section === "manager" ? "MANAGER" : "Admin accounts"}</strong></div><div className="topbar-right"><span className="environment-pill"><i />CONTROL PLANE</span><button type="button" className="topbar-logout" onClick={() => void logout()}>Sign out</button></div></header>
         <Management role={auth.role ?? "admin"} section={section} onNavigate={setSection} />
         <footer className="page-footer"><span>Nexus Lite Control</span><span>Admin actions are recorded. Gateway provisioning is a separate integration.</span></footer>
       </main>

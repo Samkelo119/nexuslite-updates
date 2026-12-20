@@ -73,3 +73,8 @@ pnpm test
 The website and native client rely on the same backend API and signed-device model. The website uses Manus OAuth sessions. Device enrollment and authorization require the authenticated user and proof of possession of a device's P-256 signing key; a Device ID by itself is not authorization. Customer expiry, enabled server assignment, device state, and applicable data caps are enforced by the API. Usage metering submitted by the client is not independently measured by a VPN gateway.
 
 This deployment setup prepares a standalone service; it does not claim that a new host is already serving the VPN app. Preserve the current Manus API until a separate client/server cutover is explicitly requested, tested, and released.
+
+
+## Owner MANAGER limits
+
+The Owner-only **MANAGER** tab configures optional daily, weekly, and monthly caps for customer accounts and TWEAKS. Customer usage aggregates across all assigned servers while each server’s own cap remains independently enforced; TWEAKS usage aggregates all sessions for a shared plug while its plug-specific caps also remain active. Blank or zero means unlimited. Windows reset in UTC (daily at midnight, weekly Monday at midnight, monthly on the first). Migration `017_manager_period_limits.sql` is additive and does not backfill historical period usage, so new policy totals start from ledger deltas recorded after the period-limit migrations are applied. Usage reads and final reports remain available when access is blocked.

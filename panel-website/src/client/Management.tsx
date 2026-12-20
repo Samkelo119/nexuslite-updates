@@ -3,7 +3,26 @@ import { measureActivitySpeeds, type ActivitySpeed, type ActivitySpeedSnapshot }
 import { getOnlineActivityDeviceIds } from "./activity-presence.js";
 
 type Role = "owner" | "admin";
-type Section = "overview" | "activity" | "customers" | "servers" | "team";
+type Section = "overview" | "activity" | "customers" | "servers" | "team" | "manager";
+type ManagerLimitKey = "customerDailyLimitBytes" | "customerWeeklyLimitBytes" | "customerMonthlyLimitBytes" | "tweaksDailyLimitBytes" | "tweaksWeeklyLimitBytes" | "tweaksMonthlyLimitBytes";
+type ManagerLimits = Record<ManagerLimitKey, string | null> & { updatedAt?: string | null };
+type ManagerLimitForm = Record<ManagerLimitKey, { amount: string; unit: "KB" | "MB" | "GB" | "TB" }>;
+const managerLimitKeys: ManagerLimitKey[] = ["customerDailyLimitBytes", "customerWeeklyLimitBytes", "customerMonthlyLimitBytes", "tweaksDailyLimitBytes", "tweaksWeeklyLimitBytes", "tweaksMonthlyLimitBytes"];
+const emptyManagerForm = (): ManagerLimitForm => Object.fromEntries(managerLimitKeys.map((key) => [key, { amount: "", unit: "GB" }])) as ManagerLimitForm;
+function managerValueFromBytes(bytes: string | null): { amount: string; unit: "KB" | "MB" | "GB" | "TB" } {
+  if (bytes === null) return { amount: "", unit: "GB" };
+  const value = BigInt(bytes);
+  const units = [["TB", 1_000_000_000_000n], ["GB", 1_000_000_000n], ["MB", 1_000_000n], ["KB", 1_000n]] as const;
+  for (const [unit, factor] of units) {
+    const scaled = value * 1_000_000n;
+    if (scaled % factor !== 0n) continue;
+    const amount = (scaled / factor).toString().padStart(7, "0");
+    const whole = amount.slice(0, -6) || "0";
+    const fraction = amount.slice(-6).replace(/0+$/, "");
+    return { amount: fraction ? `${whole}.${fraction}` : whole, unit };
+  }
+  return { amount: (value / 1_000n).toString(), unit: "KB" };
+}
 type TlsSniPanelConfig = { name: string; address: string; port: string; host: string; sni: string; insecure: boolean; pin: string; utls: string; server: string; token: string; pinnedHere: boolean; ipv6: boolean; hostHeadersText: string };
 const emptyTlsSniPanelConfig: TlsSniPanelConfig = { name: "", address: "", port: "443", host: "", sni: "", insecure: false, pin: "", utls: "Android", server: "", token: "", pinnedHere: false, ipv6: false, hostHeadersText: "" };
 type Server = { id: string; name: string; protocol: "vless" | "v2ray/tcp" | "vless_proxy" | "ssh" | "tls_sni"; active: boolean; speedTier: "FAST" | "SLOW"; serverMessage: string; createdAt?: string };
@@ -279,9 +298,19 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   const [adminName, setAdminName] = useState("");
   const [generatedAccessCode, setGeneratedAccessCode] = useState("");
   const [generatedAccessName, setGeneratedAccessName] = useState("");
+  const [managerForm, setManagerForm] = useState<ManagerLimitForm>(emptyManagerForm);
+  const [managerUpdatedAt, setManagerUpdatedAt] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setError("");
+    if (section === "manager") {
+      if (!isOwner) return;
+      const result = await api<ManagerLimits>("/api/admin/manager-limits");
+      const next = emptyManagerForm();
+      for (const key of managerLimitKeys) next[key] = managerValueFromBytes(result[key]);
+      setManagerForm(next); setManagerUpdatedAt(result.updatedAt ?? null);
+      return;
+    }
     if (section === "activity") {
       const result = await api<ActivityData>("/api/admin/activity");
       setActivityData(result);
@@ -323,6 +352,19 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
       setAccounts(result.accounts);
     }
   }, [isOwner, ownerUserId, section]);
+
+  async function saveManagerLimits(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setBusy(true); setError(""); setSuccess("");
+    try {
+      const payload = Object.fromEntries(managerLimitKeys.map((key) => [key, managerForm[key].amount.trim() === "" ? null : amountToBytes(managerForm[key].amount, managerForm[key].unit)])) as Record<ManagerLimitKey, string | null>;
+      const result = await api<ManagerLimits>("/api/admin/manager-limits", { method: "PUT", body: JSON.stringify(payload) });
+      const next = emptyManagerForm();
+      for (const key of managerLimitKeys) next[key] = managerValueFromBytes(result[key]);
+      setManagerForm(next); setManagerUpdatedAt(result.updatedAt ?? null);
+      setSuccess("MANAGER limits saved. Customer totals aggregate across assigned servers; server-specific caps remain active too. TWEAKS limits apply to shared plug usage.");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not save Manager limits."); }
+    finally { setBusy(false); }
+  }
 
   const refreshOverview = useCallback(async () => {
     try {
@@ -889,13 +931,15 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     ready: customerActivitySpeed.ready || (isOwner && plugActivitySpeed.ready),
   };
 
-  const heading = section === "overview" ? "Overview" : section === "activity" ? "Activity" : section === "customers" ? "Customers" : section === "servers" ? "Server catalogue" : "Admin accounts";
+  const heading = section === "overview" ? "Overview" : section === "activity" ? "Activity" : section === "customers" ? "Customers" : section === "servers" ? "Server catalogue" : section === "manager" ? "MANAGER" : "Admin accounts";
   const description = section === "activity"
     ? "Watch recent customer usage reports and observed counter-based speeds across devices in this workspace."
     : section === "overview"
     ? "Recently reported session usage and combined bandwidth totals, alongside your server and customer overview."
     : section === "customers"
     ? "Manage customer access and messages. Send individual notes or a broadcast to all active customer accounts."
+    : section === "manager"
+      ? "Set global daily, weekly and monthly usage caps for customer accounts and shared TWEAKS."
     : section === "servers"
       ? "Only the Owner can add or change the server catalogue. Admins can choose active entries for customers."
       : "Only the Owner can create or revoke Admin access-code accounts.";
@@ -1092,6 +1136,22 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
           </tbody></table>{servers.length === 0 && <div className="empty-state"><strong>No servers configured</strong><span>{isOwner ? "Add a named VLESS/V2Ray, VLESS Proxy, or SSH server above." : "The Owner has not added any servers yet."}</span></div>}</div>
         </section>
       </>}
+
+      {section === "manager" && isOwner && <section className="manager-dashboard" aria-label="Manager usage limits">
+        <div className="manager-hero"><div className="manager-hero-mark">⌁</div><div><div className="overview-section-label">OWNER POLICY · GLOBAL CAPS</div><h2>One control plane. Clear limits.</h2><p>Set a daily, weekly or monthly ceiling. Reaching any configured cap blocks new VPN use until that UTC window resets.</p></div><span className="manager-owner-chip">OWNER ONLY</span></div>
+        <form className="manager-form" onSubmit={(event) => void saveManagerLimits(event)}>
+          {(["customer", "tweaks"] as const).map((scope) => <fieldset className="manager-scope-card" key={scope}>
+            <legend>{scope === "customer" ? "Customer accounts" : "TWEAKS"}</legend>
+            <p>{scope === "customer" ? "Each customer’s usage is summed across all servers assigned to that customer. Existing server-specific caps apply independently as well." : "Usage is shared across all users, devices, sessions and servers for each plug. Existing plug-specific caps apply independently as well."}</p>
+            <div className="manager-period-grid">{(["daily", "weekly", "monthly"] as const).map((period) => {
+              const key = `${scope}${period[0].toUpperCase()}${period.slice(1)}LimitBytes` as ManagerLimitKey;
+              return <label className="manager-limit-field" key={key}><span>{period[0].toUpperCase() + period.slice(1)} cap</span><div className="manager-limit-control"><input aria-label={`${scope === "customer" ? "Customer" : "TWEAKS"} ${period} limit`} type="number" min="0" step="any" inputMode="decimal" placeholder="Unlimited" value={managerForm[key].amount} onChange={(event) => setManagerForm((current) => ({ ...current, [key]: { ...current[key], amount: event.target.value } }))} /><select aria-label={`${period} cap unit`} value={managerForm[key].unit} onChange={(event) => setManagerForm((current) => ({ ...current, [key]: { ...current[key], unit: event.target.value as "KB" | "MB" | "GB" | "TB" } }))}><option>KB</option><option>MB</option><option>GB</option><option>TB</option></select></div><small>Blank or 0 = no cap</small></label>;
+            })}</div>
+          </fieldset>)}
+          <div className="manager-submit-row"><p>Windows use UTC: daily resets at 00:00, weekly on Monday at 00:00, monthly on the first day at 00:00. Limits are enforced on reported usage; no historical period usage is backfilled.</p><button className="primary-button" type="submit" disabled={busy}>{busy ? "Saving…" : "Save limits"}</button></div>
+        </form>
+        <div className="manager-audit-note"><span className="manager-live-dot" />Changes are enforced by the API and recorded in the Owner audit log.{managerUpdatedAt ? <span> Last saved {new Date(managerUpdatedAt).toLocaleString()}.</span> : null}</div>
+      </section>}
 
       {section === "team" && isOwner && <>
         <section className="content-card management-card">

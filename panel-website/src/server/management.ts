@@ -22,6 +22,25 @@ const actor = (res: Response) => res.locals.user as UserRecord;
 const noStore = (res: Response) => res.setHeader("Cache-Control", "no-store");
 const MAX_CUSTOMER_LIMIT_BYTES = 100_000_000_000_000n;
 const MAX_TWEAK_LIMIT_BYTES = 1_000_000_000_000_000n;
+const managerLimitBodySchema = z.object({
+  customerDailyLimitBytes: z.union([z.string().regex(/^(?:0|[1-9]\d{0,29})$/), z.null()]),
+  customerWeeklyLimitBytes: z.union([z.string().regex(/^(?:0|[1-9]\d{0,29})$/), z.null()]),
+  customerMonthlyLimitBytes: z.union([z.string().regex(/^(?:0|[1-9]\d{0,29})$/), z.null()]),
+  tweaksDailyLimitBytes: z.union([z.string().regex(/^(?:0|[1-9]\d{0,29})$/), z.null()]),
+  tweaksWeeklyLimitBytes: z.union([z.string().regex(/^(?:0|[1-9]\d{0,29})$/), z.null()]),
+  tweaksMonthlyLimitBytes: z.union([z.string().regex(/^(?:0|[1-9]\d{0,29})$/), z.null()]),
+}).strict();
+function managerLimitResponse(row: RowDataPacket) {
+  return {
+    customerDailyLimitBytes: row.customerDailyLimitBytes == null ? null : String(row.customerDailyLimitBytes),
+    customerWeeklyLimitBytes: row.customerWeeklyLimitBytes == null ? null : String(row.customerWeeklyLimitBytes),
+    customerMonthlyLimitBytes: row.customerMonthlyLimitBytes == null ? null : String(row.customerMonthlyLimitBytes),
+    tweaksDailyLimitBytes: row.tweaksDailyLimitBytes == null ? null : String(row.tweaksDailyLimitBytes),
+    tweaksWeeklyLimitBytes: row.tweaksWeeklyLimitBytes == null ? null : String(row.tweaksWeeklyLimitBytes),
+    tweaksMonthlyLimitBytes: row.tweaksMonthlyLimitBytes == null ? null : String(row.tweaksMonthlyLimitBytes),
+    updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : row.updatedAt == null ? null : String(row.updatedAt),
+  };
+}
 const TWEAK_SERVER_PROTOCOLS = ["vless", "v2ray/tcp", "vless_proxy", "ssh"] as const;
 function uniqueServerIds(serverIds: string[] | undefined, legacyServerId?: string): string[] {
   return [...new Set(serverIds?.length ? serverIds : legacyServerId ? [legacyServerId] : [])];
@@ -1075,6 +1094,69 @@ export function registerManagementRoutes(router: Router): void {
       res.json({ userId: params.data.userId, deleted: true, retainedCustomerHistory: true });
     } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
     finally { connection.release(); }
+  }));
+
+  router.get("/admin/manager-limits", requireAdmin, requireOwner, wrap(async (_req, res) => {
+    noStore(res);
+    try {
+      const [rows] = await getPool().execute<RowDataPacket[]>(
+        `SELECT CAST(customer_daily_limit_bytes AS CHAR) AS customerDailyLimitBytes,
+                CAST(customer_weekly_limit_bytes AS CHAR) AS customerWeeklyLimitBytes,
+                CAST(customer_monthly_limit_bytes AS CHAR) AS customerMonthlyLimitBytes,
+                CAST(tweaks_daily_limit_bytes AS CHAR) AS tweaksDailyLimitBytes,
+                CAST(tweaks_weekly_limit_bytes AS CHAR) AS tweaksWeeklyLimitBytes,
+                CAST(tweaks_monthly_limit_bytes AS CHAR) AS tweaksMonthlyLimitBytes,
+                updated_at AS updatedAt
+         FROM manager_period_limits WHERE setting_id = 1 LIMIT 1`,
+      );
+      if (!rows[0]) { res.status(503).json({ error: "manager_limits_unavailable" }); return; }
+      res.json(managerLimitResponse(rows[0]));
+    } catch {
+      res.status(503).json({ error: "manager_limits_unavailable" });
+    }
+  }));
+
+  router.put("/admin/manager-limits", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+    noStore(res);
+    const body = managerLimitBodySchema.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ error: "invalid_manager_limits" }); return; }
+    const owner = actor(res);
+    const connection = await getPool().getConnection();
+    try {
+      await connection.beginTransaction();
+      const [settings] = await connection.execute<RowDataPacket[]>(
+        "SELECT setting_id FROM manager_period_limits WHERE setting_id = 1 FOR UPDATE",
+      );
+      if (!settings[0]) { await connection.rollback(); res.status(503).json({ error: "manager_limits_unavailable" }); return; }
+      const values = body.data;
+      await connection.execute(
+        `UPDATE manager_period_limits SET
+           customer_daily_limit_bytes = ?, customer_weekly_limit_bytes = ?, customer_monthly_limit_bytes = ?,
+           tweaks_daily_limit_bytes = ?, tweaks_weekly_limit_bytes = ?, tweaks_monthly_limit_bytes = ?,
+           updated_by_user_id = ?
+         WHERE setting_id = 1`,
+        [values.customerDailyLimitBytes, values.customerWeeklyLimitBytes, values.customerMonthlyLimitBytes,
+          values.tweaksDailyLimitBytes, values.tweaksWeeklyLimitBytes, values.tweaksMonthlyLimitBytes, owner.id],
+      );
+      await audit(connection, owner.id, "manager.period_limits_updated", { ...values });
+      const [updated] = await connection.execute<RowDataPacket[]>(
+        `SELECT CAST(customer_daily_limit_bytes AS CHAR) AS customerDailyLimitBytes,
+                CAST(customer_weekly_limit_bytes AS CHAR) AS customerWeeklyLimitBytes,
+                CAST(customer_monthly_limit_bytes AS CHAR) AS customerMonthlyLimitBytes,
+                CAST(tweaks_daily_limit_bytes AS CHAR) AS tweaksDailyLimitBytes,
+                CAST(tweaks_weekly_limit_bytes AS CHAR) AS tweaksWeeklyLimitBytes,
+                CAST(tweaks_monthly_limit_bytes AS CHAR) AS tweaksMonthlyLimitBytes,
+                updated_at AS updatedAt
+         FROM manager_period_limits WHERE setting_id = 1 LIMIT 1`,
+      );
+      await connection.commit();
+      res.json(managerLimitResponse(updated[0]));
+    } catch (error) {
+      await connection.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      connection.release();
+    }
   }));
 
   router.post("/admin/team/:userId/revoke", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {

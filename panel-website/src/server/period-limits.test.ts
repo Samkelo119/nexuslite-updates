@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { allCapsReached, capReached, parsePeriodLimit, periodEndExclusiveUtc, periodStartUtc, remainingPeriodBytes, usageSnapshotDelta } from "./period-limits.js";
+import { allCapsReached, capReached, parsePeriodLimit, periodEndExclusiveUtc, periodStartUtc, periodStatus, remainingPeriodBytes, sumPeriodUsageRows, usageSnapshotDelta } from "./period-limits.js";
 
 describe("period byte limits", () => {
   it("uses decimal units and accepts arbitrary precise amounts", () => {
@@ -31,6 +31,37 @@ describe("period byte limits", () => {
     assert.equal(allCapsReached(used, { daily: "100", weekly: "200", monthly: null }), true);
     assert.equal(allCapsReached(used, { daily: null, weekly: "100", monthly: "200" }), true);
     assert.equal(allCapsReached(used, { daily: null, weekly: null, monthly: "101" }), false);
+  });
+  it("aggregates one customer's current-period use across every assigned server exactly", () => {
+    const customerUsage = sumPeriodUsageRows([
+      { periodType: "daily", usedBytes: "9007199254740993" },
+      { periodType: "daily", usedBytes: "7" },
+      { periodType: "weekly", usedBytes: "11" },
+      { periodType: "daily", usedBytes: "999999999999999999999" },
+    ]);
+    assert.deepEqual(customerUsage, {
+      daily: "1000009007199254740999",
+      weekly: "11",
+      monthly: "0",
+    });
+    assert.equal(allCapsReached(customerUsage, { daily: "1000009007199254740999", weekly: null, monthly: null }), true);
+  });
+  it("returns exact aggregate usage, remaining bytes, and UTC reset timestamps", () => {
+    const status = periodStatus(
+      { daily: "999", weekly: "100", monthly: "0" },
+      { daily: "1000", weekly: null, monthly: "0" },
+      new Date("2026-12-20T23:59:59.000Z"),
+    );
+    assert.deepEqual(status.daily, { usedBytes: "999", limitBytes: "1000", remainingBytes: "1", resetAt: "2026-12-21T00:00:00.000Z", reached: false });
+    assert.equal(status.weekly.remainingBytes, null);
+    assert.equal(status.monthly.reached, false);
+  });
+  it("combines Manager-wide and local per-plug caps against the same shared plug usage", () => {
+    const sharedPlugUsage = { daily: "250", weekly: "700", monthly: "900" };
+    const managerCaps = { daily: "300", weekly: "700", monthly: null };
+    const localPlugCaps = { daily: "250", weekly: null, monthly: "1000" };
+    assert.equal(allCapsReached(sharedPlugUsage, managerCaps), true);
+    assert.equal(allCapsReached(sharedPlugUsage, localPlugCaps), true);
   });
   it("attributes only newly observed monotonic snapshot bytes; retries and resets add nothing twice", () => {
     assert.deepEqual(usageSnapshotDelta("100", "20", "150", "20"), { download: "50", upload: "0" });
