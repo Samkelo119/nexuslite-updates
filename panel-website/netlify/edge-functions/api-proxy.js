@@ -1,17 +1,39 @@
 const API_ORIGIN = "https://vpncontrol-rvkz5jef.manus.space";
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export default async (request) => {
   const publicUrl = new URL(request.url);
+  const browserOrigin = request.headers.get("origin");
+
+  // Netlify's proxy to the existing Manus API does not preserve the public host.
+  // Enforce the browser's real same-origin boundary here before translating the
+  // Origin for the upstream API's own same-origin middleware.
+  if (
+    (browserOrigin !== null && browserOrigin !== publicUrl.origin) ||
+    (!SAFE_METHODS.has(request.method) && browserOrigin !== publicUrl.origin)
+  ) {
+    return Response.json({ error: "same_origin_request_required" }, {
+      status: 403,
+      headers: { "cache-control": "no-store" },
+    });
+  }
+
   const upstreamUrl = new URL(publicUrl.pathname + publicUrl.search, API_ORIGIN);
   const headers = new Headers(request.headers);
 
-  // Never trust client-supplied forwarding metadata. Recreate it from the
-  // public URL Netlify received so the API's same-origin check sees the site.
-  for (const name of ["host", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port"]) {
+  // Do not let client-supplied forwarding headers influence the API's origin
+  // calculation. The API sees its own HTTPS host and matching Origin instead.
+  for (const name of [
+    "host",
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-proto",
+  ]) {
     headers.delete(name);
   }
-  headers.set("x-forwarded-host", publicUrl.host);
-  headers.set("x-forwarded-proto", publicUrl.protocol.slice(0, -1));
+  headers.set("origin", API_ORIGIN);
 
   const init = {
     method: request.method,
