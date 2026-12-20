@@ -2,7 +2,6 @@ services:
   - type: web
     name: nexuslite-panel
     runtime: docker
-    rootDir: ./panel-website
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
     preDeployCommand: pnpm db:migrate

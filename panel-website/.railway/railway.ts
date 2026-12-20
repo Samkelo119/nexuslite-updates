@@ -2,9 +2,7 @@ import { defineRailway, github, project, service } from "railway/iac";
 
 export default defineRailway(() => {
   const panel = service("nexuslite-panel", {
-    source: github("Samkelo119/nexuslite-updates", {
-      rootDirectory: "panel-website",
-    }),
+    source: github("Samkelo119/nexuslite-updates"),
     build: {
       builder: "DOCKERFILE",
       dockerfilePath: "Dockerfile",

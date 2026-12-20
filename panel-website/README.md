@@ -1,6 +1,6 @@
 # Nexus Lite panel website and API
 
-This directory is the deployable React/Vite panel plus its Express API, TypeScript sources, and additive MySQL migrations. The API handles the Owner/Admin website and the VPN client's shared panel operations. Use this directory as the project root on Vercel, Render, and Railway; Render's Blueprint is at the repository root.
+This directory is the deployable React/Vite panel plus its Express API, TypeScript sources, and additive MySQL migrations. The API handles the Owner/Admin website and the VPN client's shared panel operations. Use this directory as the project root on Vercel. Render and Railway use the repository-root Dockerfile, which builds this subproject; Render's Blueprint is also at the repository root.
 
 ## Keep the VPN app connected
 
@@ -34,7 +34,7 @@ Vercel Express and function configuration references: [Express on Vercel](https:
 ## Deploy with Render
 
 1. Create a Blueprint from this repository using the root `render.yaml`.
-2. The Blueprint builds `panel-website/Dockerfile`, checks `/healthz`, and runs `pnpm db:migrate` as a pre-deploy command. Set all required variables as protected Render environment values.
+2. The Blueprint uses the repository-root `Dockerfile` with the repository root as its build context; that Dockerfile installs and builds `panel-website/`. It checks `/healthz` and runs `pnpm db:migrate` as a pre-deploy command. Set all required variables as protected Render environment values.
 3. Render does not provision this application's MySQL database in the Blueprint. Supply a persistent, reachable MySQL service and its `DATABASE_URL`.
 4. The service has `RUN_MIGRATIONS_ON_START=false` because the migration runs in the pre-deploy step. The Blueprint sets `autoDeployTrigger: off`; deployments remain manual until deliberately changed in Render.
 5. Add the Render hostname and `/api/auth/callback` to the OAuth configuration. Verify the new service before considering any separately approved API cutover.
@@ -43,7 +43,7 @@ Render references: [Blueprint Specification](https://render.com/docs/blueprint-s
 
 ## Deploy with Railway
 
-1. Create or select a Railway project and link the repository. From `panel-website/`, run `pnpm install --frozen-lockfile`, then `railway config plan` and review the plan. The Railway IaC definition uses the `panel-website` root directory and Dockerfile, runs migrations as a pre-deploy command, and checks `/healthz`.
+1. Create or select a Railway project and link the repository. From `panel-website/`, run `pnpm install --frozen-lockfile`, then `railway config plan` and review the plan. The Railway IaC definition builds from the repository root using the root `Dockerfile`, runs migrations as a pre-deploy command, and checks `/healthz`.
 2. Set `DATABASE_URL`, the three Manus OAuth variables, and `VPN_ADMIN_EMAILS` as protected Railway variables before deployment. Provide a persistent MySQL database; the config intentionally does not create a second database or copy production records.
 3. The service sets `RUN_MIGRATIONS_ON_START=false` because Railway runs the migration in its pre-deploy step. Update the OAuth callback allowlist for the Railway hostname.
 4. `railway config apply` changes Railway infrastructure and may create/start the configured service. It has not been run as part of this source-preparation task; inspect the plan and apply only when you intend to provision there.
