@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: nexuslite-panel
+    runtime: docker
+    rootDir: ./panel-website
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    preDeployCommand: pnpm db:migrate
+    autoDeployTrigger: off
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RUN_MIGRATIONS_ON_START
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: MANUS_PROJECT_ID
+        sync: false
+      - key: MANUS_OAUTH_PORTAL_URL
+        sync: false
+      - key: MANUS_OAUTH_API_URL
+        sync: false
+      - key: VPN_ADMIN_EMAILS
+        sync: false

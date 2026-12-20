@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "if [ \"$VERCEL_ENV\" = \"production\" ]; then pnpm db:migrate; fi && pnpm build",
+  "functions": {
+    "src/server/index.ts": {
+      "includeFiles": "dist/client/**"
+    }
+  }
+}
