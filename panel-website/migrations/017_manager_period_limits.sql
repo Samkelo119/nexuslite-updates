@@ -1,5 +1,5 @@
 -- Owner-configured global policies. Customer limits aggregate each customer's
--- customer_server ledger rows; TWEAKS limits aggregate the shared free_plug scope.
+-- customer_server ledger rows and TWEAKS limits aggregate the shared free_plug scope.
 CREATE TABLE IF NOT EXISTS manager_period_limits (
   setting_id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
   customer_daily_limit_bytes DECIMAL(30,0) UNSIGNED NULL,
