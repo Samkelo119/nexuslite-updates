@@ -1,0 +1,50 @@
+{
+  "id": 22,
+  "packageName": "com.nexus.lite",
+  "versionCode": 22,
+  "versionName": "0.3.1",
+  "tag_name": "v0.3.1",
+  "name": "Nexus Lite 0.3.1",
+  "assets": [
+    {
+      "id": 1,
+      "name": "nexus-lite-arm64-v8a.apk",
+      "abi": "arm64-v8a",
+      "size": 39189009,
+      "digest": "sha256:6e55f2b6e2c6b9be4eba68192ddf87cef7407e92c84e54292756c2730fc9a7f0",
+      "browser_download_url": "https://vpncontrol-rvkz5jef.manus.space/app-updates/nexus-lite-arm64-v8a.apk",
+      "storagePath": "/manus-storage/public/nexus-lite-arm64-v8a-v0.3.1_423b5d7b.bin"
+    },
+    {
+      "id": 2,
+      "name": "nexus-lite-armeabi-v7a.apk",
+      "abi": "armeabi-v7a",
+      "size": 39989997,
+      "digest": "sha256:70b1d29a2de5fb4d3d0f64d7cd5319eaeef0101bb16fab48dd2e1fcc73b952da",
+      "browser_download_url": "https://vpncontrol-rvkz5jef.manus.space/app-updates/nexus-lite-armeabi-v7a.apk",
+      "storagePath": "/manus-storage/public/nexus-lite-armeabi-v7a-v0.3.1_9f87cb6f.bin"
+    },
+    {
+      "id": 3,
+      "name": "nexus-lite-x86_64.apk",
+      "abi": "x86_64",
+      "size": 40407939,
+      "digest": "sha256:5b8910f4c1109b855d20b7332817f6f1dba899053e4767f215152dfd9f7d79fc",
+      "browser_download_url": "https://vpncontrol-rvkz5jef.manus.space/app-updates/nexus-lite-x86_64.apk",
+      "storagePath": "/manus-storage/public/nexus-lite-x86_64-v0.3.1_e0c118f8.bin"
+    },
+    {
+      "id": 4,
+      "name": "nexus-lite-x86.apk",
+      "abi": "x86",
+      "size": 40863677,
+      "digest": "sha256:2d84f39a496b97162d662fcff7ac75d4f21111c4dc91dac99fdba16ba68a37a7",
+      "browser_download_url": "https://vpncontrol-rvkz5jef.manus.space/app-updates/nexus-lite-x86.apk",
+      "storagePath": "/manus-storage/public/nexus-lite-x86-v0.3.1_a7fbb571.bin"
+    }
+  ],
+  "apkUrl": "https://vpncontrol-rvkz5jef.manus.space/app-updates/nexus-lite-arm64-v8a.apk",
+  "sha256": "6e55f2b6e2c6b9be4eba68192ddf87cef7407e92c84e54292756c2730fc9a7f0",
+  "sizeBytes": 39189009,
+  "releaseNotes": "TWEAKS shows shared usage across all devices using exact server byte totals and caps; connection retry improvements."
+}

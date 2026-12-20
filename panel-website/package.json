@@ -1,0 +1,35 @@
+{
+  "name": "nexuslite-panel-website",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "dev": "tsx watch src/server/index.ts",
+    "build": "tsc --noEmit && vite build",
+    "start": "tsx src/server/index.ts",
+    "db:migrate": "tsx src/server/migrate.ts",
+    "test": "tsx --test src/server/customer-scope.test.ts src/server/customer-servers.test.ts src/server/customer-usage.test.ts src/server/customer-device.test.ts src/server/customer-config.test.ts src/server/v2ray-tcp.test.ts src/server/free-plug-usage.test.ts src/server/data-limits.test.ts src/server/usage-week.test.ts src/server/server-config-validation.test.ts src/server/activity-scope.test.ts src/client/activity-speed.test.ts src/client/activity-presence.test.ts src/server/server-display.test.ts src/server/period-limits.test.ts"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "4.5.0",
+    "cookie": "1.0.2",
+    "dotenv": "16.6.1",
+    "express": "4.21.2",
+    "express-rate-limit": "7.5.0",
+    "helmet": "8.1.0",
+    "mysql2": "3.14.1",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "tsx": "4.20.3",
+    "zod": "3.25.42"
+  },
+  "devDependencies": {
+    "@types/express": "4.17.21",
+    "@types/node": "22.15.30",
+    "@types/react": "19.1.6",
+    "@types/react-dom": "19.1.6",
+    "typescript": "5.8.3",
+    "vite": "6.3.5"
+  }
+}

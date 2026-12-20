@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/app/libs/libXray-v26.11.9.aar
+android/app/libs/vpnengine.aar
+android/**/build/
