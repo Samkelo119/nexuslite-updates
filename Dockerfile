@@ -10,5 +10,5 @@ COPY panel-website/ ./
 RUN pnpm build
 
 ENV NODE_ENV=production
-EXPOSE 3000
+EXPOSE 10000
 CMD ["pnpm", "start"]

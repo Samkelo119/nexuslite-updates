@@ -15,6 +15,8 @@ Set these server-side environment variables in the hosting provider; do not add 
 - `DATABASE_URL`: persistent MySQL connection URL. The server parses `mysql://USER:PASSWORD@HOST:3306/DATABASE`; append `?ssl=true` when the database requires TLS. The database must be reachable from the service and should be backed up.
 - `MANUS_PROJECT_ID`, `MANUS_OAUTH_PORTAL_URL`, and `MANUS_OAUTH_API_URL`: exact values from the configured Manus OAuth integration.
 - `VPN_ADMIN_EMAILS`: protected value; the first entry must be the bootstrap Owner's exact OAuth email in lowercase. Do not use a public or throwaway address. Other access is managed by Owner invitations.
+- `NEXUS_OWNER_BOOTSTRAP_PASSWORD`: a long, unique secret used by the Owner bootstrap flow.
+- `NEXUS_SERVER_CONFIG_KEY`: a stable secret used to encrypt saved server configurations. Back it up; changing it makes previously encrypted configs unreadable.
 - `NODE_ENV=production` for a production service.
 
 The server must be reachable over HTTPS. After assigning a public hostname, configure the OAuth application to allow that hostname and its callback URL, `https://<your-host>/api/auth/callback`. Repeat for any separate preview/staging host as appropriate. The callback origin is derived from the incoming request; HTTPS proxy headers are trusted.
@@ -34,17 +36,17 @@ Vercel Express and function configuration references: [Express on Vercel](https:
 ## Deploy with Render
 
 1. Create a Blueprint from this repository using the root `render.yaml`.
-2. The Blueprint uses the repository-root `Dockerfile` with the repository root as its build context; that Dockerfile installs and builds `panel-website/`. It checks `/healthz` and runs `pnpm db:migrate` as a pre-deploy command. Set all required variables as protected Render environment values.
-3. Render does not provision this application's MySQL database in the Blueprint. Supply a persistent, reachable MySQL service and its `DATABASE_URL`.
-4. The service has `RUN_MIGRATIONS_ON_START=false` because the migration runs in the pre-deploy step. The Blueprint sets `autoDeployTrigger: off`; deployments remain manual until deliberately changed in Render.
-5. Add the Render hostname and `/api/auth/callback` to the OAuth configuration. Verify the new service before considering any separately approved API cutover.
+2. The Blueprint pins the service root and Docker build context to the repository root and uses its root `Dockerfile`, which builds `panel-website/`. For an existing service configured manually, set **Root Directory** to the repository root (blank), **Dockerfile Path** to `Dockerfile`, and **Docker Context** to `.`; a nested root is why Render can report that the root Dockerfile is missing. The image binds to port `10000` and the health check is `/healthz`.
+3. The Blueprint does not use Render's paid-only `preDeployCommand`. It runs additive MySQL migrations at service startup, so leave `RUN_MIGRATIONS_ON_START=true`. Set all prompted variables as protected Render environment values.
+4. Render does not provision this application's MySQL database in the Blueprint. Supply a persistent, reachable MySQL service and its `DATABASE_URL`. If reusing the live database, use the same `NEXUS_SERVER_CONFIG_KEY` as the current service and take a backup before deploying.
+5. The Blueprint sets `autoDeployTrigger: off`; deployments remain manual. Add the Render hostname and `/api/auth/callback` to the OAuth configuration, and verify the service before considering any separately approved API cutover.
 
 Render references: [Blueprint Specification](https://render.com/docs/blueprint-spec) and [Pre-deploy Command](https://render.com/docs/deploys#pre-deploy-command).
 
 ## Deploy with Railway
 
 1. Create or select a Railway project and link the repository. From `panel-website/`, run `pnpm install --frozen-lockfile`, then `railway config plan` and review the plan. The Railway IaC definition builds from the repository root using the root `Dockerfile`, runs migrations as a pre-deploy command, and checks `/healthz`.
-2. Set `DATABASE_URL`, the three Manus OAuth variables, and `VPN_ADMIN_EMAILS` as protected Railway variables before deployment. Provide a persistent MySQL database; the config intentionally does not create a second database or copy production records.
+2. Set all required variables above as protected Railway variables before deployment. Provide a persistent MySQL database; the config intentionally does not create a second database or copy production records.
 3. The service sets `RUN_MIGRATIONS_ON_START=false` because Railway runs the migration in its pre-deploy step. Update the OAuth callback allowlist for the Railway hostname.
 4. `railway config apply` changes Railway infrastructure and may create/start the configured service. It has not been run as part of this source-preparation task; inspect the plan and apply only when you intend to provision there.
 
@@ -52,7 +54,7 @@ The config uses Railway's current TypeScript Infrastructure as Code (`.railway/r
 
 ## Migrations, builds, and operations
 
-The Docker image uses Node 22, Corepack/pnpm, a frozen lockfile, `pnpm build`, and `pnpm start`. Render and Railway run numbered additive SQL migrations before deployment. Vercel runs them in its Production build command only. Do not run multiple production migration commands concurrently; review migrations and maintain a database backup before a production cutover. The `/healthz` endpoint is a lightweight liveness check and does not verify MySQL availability.
+The Docker image uses Node 22, Corepack/pnpm, a frozen lockfile, `pnpm build`, and `pnpm start`. Render runs numbered additive SQL migrations at service startup; Railway uses its pre-deploy step; Vercel runs them in its Production build command only. Do not run multiple production migration commands concurrently; review migrations and maintain a database backup before a production cutover. The `/healthz` endpoint is a lightweight liveness check and does not verify MySQL availability.
 
 Useful checks from this directory:
 
