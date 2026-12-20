@@ -1,0 +1,13 @@
+[build]
+  base = "panel-website"
+  command = "pnpm build"
+  publish = "dist/client"
+
+[[edge_functions]]
+  function = "api-proxy"
+  path = "/api/*"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

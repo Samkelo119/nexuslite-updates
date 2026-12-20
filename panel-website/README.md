@@ -23,6 +23,10 @@ The server must be reachable over HTTPS. After assigning a public hostname, conf
 
 For local development, copy `.env.example` to `.env`, replace the placeholders with valid values, then run `pnpm install` and `pnpm dev`. Never commit `.env`.
 
+## Deploy the website on Netlify
+
+Import `Samkelo119/nexuslite-updates` and leave the Netlify base/build/publish settings to the repository-root `netlify.toml`. It builds this directory with `pnpm build` and publishes the generated website from `dist/client`; do not set the repository root as the publish directory. The `/api/*` Netlify Edge Function proxies panel requests to the existing shared Nexus API at `https://vpncontrol-rvkz5jef.manus.space`. It explicitly forwards the public Netlify host and HTTPS scheme for the API's same-origin checks, passes browser cookies through, and marks API responses as non-cacheable. The final rewrite serves `index.html` for website routes. This keeps the Netlify-hosted website connected to the API used by the VPN app. Netlify serves the static website here; it does not host this repository's Express API or database. Do not change the app's API host or move production traffic as part of a Netlify deploy.
+
 ## Deploy with Vercel
 
 1. Import `Samkelo119/nexuslite-updates` and set **Root Directory** to `panel-website`.
