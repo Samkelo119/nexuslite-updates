@@ -188,6 +188,15 @@ export function requireOwner(_req: Request, res: Response, next: NextFunction): 
   next();
 }
 
+/** Allows Owner or Super Admin workspace controls; routes must still enforce creator scoping for Super Admins. */
+export function requireWorkspaceOwner(_req: Request, res: Response, next: NextFunction): void {
+  if (res.locals.adminRole !== "owner" && res.locals.adminRole !== "super_admin") {
+    res.status(403).json({ error: "workspace_owner_access_required" });
+    return;
+  }
+  next();
+}
+
 export function requireSameOrigin(req: Request, res: Response, next: NextFunction): void {
   try {
     if (!req.get("origin") || req.get("origin") !== getPublicOrigin(req)) { res.status(403).json({ error: "same_origin_request_required" }); return; }
@@ -207,7 +216,7 @@ export function registerAuthRoutes(router: Router): void {
       if (accessCode && !/^NEXUS-[0-9A-F]{36}$/.test(accessCode)) { res.status(401).json({ error: "invalid_credentials" }); return; }
       if (!accessCode && (!username || username.length > 64 || password.length < 1 || password.length > 1024)) { res.status(400).json({ error: "invalid_credentials" }); return; }
       const lookupField = accessCode ? "p.access_code_hash" : "p.username";
-      const lookupValue = accessCode ? sha256(accessCode) : username;
+      const lookupValue = accessCode ? sha256(accessCode) : username.toLowerCase();
       const [rows] = await getPool().execute<RowDataPacket[]>(
         `SELECT p.user_id AS userId, p.password_hash AS passwordHash, p.active AS credentialActive,
                 CASE WHEN p.access_code_hash IS NOT NULL THEN COALESCE(NULLIF(u.display_name, ''), CONCAT('Admin ', RIGHT(p.user_id, 8))) ELSE p.username END AS username,

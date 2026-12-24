@@ -2,14 +2,16 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { addAuditEvent, getPool, sha256, type PoolConnection, type RowDataPacket, type UserRecord } from "./db.js";
-import { hashPanelPassword, requireAdmin, requireOwner, requireSameOrigin } from "./auth.js";
+import { hashPanelPassword, requireAdmin, requireOwner, requireSameOrigin, requireWorkspaceOwner } from "./auth.js";
 import { normalizeCustomerServerIds } from "./customer-servers.js";
 import { normalizeCustomerDeviceId } from "./customer-device.js";
-import { broadcastAudienceAllowedForRole, broadcastCounts, broadcastRequestSchema, broadcastWritesCustomers, broadcastWritesFreePlugs } from "./broadcast.js";
+import { broadcastAudienceAllowedForRole, broadcastCounts, broadcastRequestSchema, broadcastUsesAllCustomerWorkspaces, broadcastWritesCustomers, broadcastWritesFreePlugs } from "./broadcast.js";
+import { ownerMayDeleteSuperAdminDirectly } from "./team-account-policy.js";
 import { requestedCustomerCreatorId } from "./customer-scope.js";
 import { freePlugNoteSchema } from "./free-plug-note.js";
 import { freePlugActiveSchema } from "./free-plug-validation.js";
 import { freePlugQuota } from "./free-plug-usage.js";
+import { durationSecondsSelect, isMissingDurationSecondsColumn } from "./free-plug-schema.js";
 import { parseUsageWeekStart } from "./usage-week.js";
 import { serverConfigurationError } from "./server-config-validation.js";
 import { parseServerDisplayUpdate } from "./server-display.js";
@@ -51,15 +53,21 @@ function requestedDataLimitBytes(data: { dataLimitBytes?: string; dataLimitGb?: 
     return value > 0n && value <= maximum ? value : null;
   } catch { return null; }
 }
-async function resolveCustomerCreatorId(role: string | undefined, userId: string, requestedId?: string): Promise<{ creatorId: string } | { error: "owner_access_required" | "admin_account_not_found" }> {
+export async function resolveCustomerCreatorId(role: string | undefined, userId: string, requestedId?: string): Promise<{ creatorId: string } | { error: "owner_access_required" | "admin_account_not_found" }> {
   const decision = requestedCustomerCreatorId(role, userId, requestedId);
   if ("error" in decision) return decision;
   const creatorId = decision.creatorId;
   if (creatorId !== userId) {
-    const [rows] = await getPool().execute<RowDataPacket[]>("SELECT user_id FROM admin_users WHERE user_id = ? AND role = 'admin' LIMIT 1", [creatorId]);
+    const [rows] = role === "super_admin"
+      ? await getPool().execute<RowDataPacket[]>("SELECT a.user_id FROM admin_users a JOIN panel_credentials p ON p.user_id = a.user_id WHERE a.user_id = ? AND a.role = 'admin' AND p.created_by_user_id = ? LIMIT 1", [creatorId, userId])
+      : await getPool().execute<RowDataPacket[]>("SELECT user_id FROM admin_users WHERE user_id = ? AND role = 'admin' LIMIT 1", [creatorId]);
     if (!rows[0]) return { error: "admin_account_not_found" };
   }
   return { creatorId };
+}
+async function allowedServerIdsForAdmin(userId: string): Promise<string[]> {
+  const [rows] = await getPool().execute<RowDataPacket[]>("SELECT server_id AS serverId FROM admin_server_access WHERE admin_user_id = ? ORDER BY server_id", [userId]);
+  return rows.map((row) => String(row.serverId));
 }
 function serverConfigurationMessage(code: string): string {
   switch (code) {
@@ -141,44 +149,45 @@ export function registerManagementRoutes(router: Router): void {
   }));
   router.get("/admin/free-plugs", requireAdmin, wrap(async (req, res) => {
     noStore(res);
-    const owner = String(res.locals.adminRole ?? "") === "owner";
     const weekStart = parseUsageWeekStart(req.query.weekStart);
     if (weekStart === null) { res.status(400).json({ error: "invalid_usage_week_start" }); return; }
-    let usageAvailable = owner;
+    const role = String(res.locals.adminRole ?? ""), user = actor(res);
+    const workspaceClause = role === "owner" ? "" : " WHERE p.created_by_user_id = ?";
+    // TWEAKS usage is intentionally exposed only as one shared aggregate per plug;
+    // it contains no device, customer, or per-session identifiers.
+    let usageAvailable = true;
+    let hasDurationSeconds = true;
     let rows: RowDataPacket[];
-    if (!owner) {
-      const [result] = await getPool().query<RowDataPacket[]>(
-        `SELECT p.id, p.name, p.server_id AS serverId, s.name AS serverName, s.protocol, s.active AS serverActive,
-                p.days, CAST(p.data_limit_gb AS CHAR) AS dataLimitGb, CAST(p.daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(p.weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(p.monthly_limit_bytes AS CHAR) AS monthlyLimitBytes, p.note, p.speed_tier AS speedTier,
-                s.server_message AS serverMessage, p.active, p.created_at AS createdAt,
-                CAST('0' AS CHAR) AS usedBytes, CAST('0' AS CHAR) AS weeklyUsedBytes
-         FROM free_plugs p JOIN vpn_servers s ON s.id = p.server_id ORDER BY p.created_at DESC`,
-      );
-      rows = result;
-    } else {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const usageSelect = usageAvailable
+        ? `CAST(COALESCE((SELECT SUM(u.download_bytes) + SUM(u.upload_bytes) FROM free_plug_usage_sessions u WHERE u.free_plug_id = p.id), 0) AS CHAR) AS usedBytes,
+           CAST(COALESCE((SELECT SUM(t.download_bytes) + SUM(t.upload_bytes) FROM period_usage_totals t WHERE t.scope_type = 'free_plug' AND t.scope_id = p.id AND t.period_type = 'daily' AND t.period_start = UTC_DATE()), 0) AS CHAR) AS todayUsedBytes,
+           CAST(COALESCE((SELECT SUM(t.download_bytes) + SUM(t.upload_bytes) FROM period_usage_totals t WHERE t.scope_type = 'free_plug' AND t.scope_id = p.id AND t.period_type = 'daily' AND t.period_start BETWEEN DATE_SUB(UTC_DATE(), INTERVAL 6 DAY) AND UTC_DATE()), 0) AS CHAR) AS rollingSevenDaysUsedBytes,
+           CAST(COALESCE((SELECT SUM(t.download_bytes) + SUM(t.upload_bytes) FROM period_usage_totals t
+             WHERE t.scope_type = 'free_plug' AND t.scope_id = p.id AND t.period_type = 'daily'
+               AND t.period_start >= DATE(?) AND t.period_start < DATE_ADD(DATE(?), INTERVAL 7 DAY)), 0) AS CHAR) AS weeklyUsedBytes`
+        : `CAST('0' AS CHAR) AS usedBytes, CAST('0' AS CHAR) AS todayUsedBytes, CAST('0' AS CHAR) AS rollingSevenDaysUsedBytes, CAST('0' AS CHAR) AS weeklyUsedBytes`;
+      const sql = `SELECT p.id, p.name, p.server_id AS serverId, s.name AS serverName, s.protocol, s.active AS serverActive,
+                p.days, ${durationSecondsSelect(hasDurationSeconds)}, CAST(p.data_limit_gb AS CHAR) AS dataLimitGb, CAST(p.daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(p.weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(p.monthly_limit_bytes AS CHAR) AS monthlyLimitBytes, p.note, p.speed_tier AS speedTier,
+                s.server_message AS serverMessage, p.active, p.created_at AS createdAt, ${usageSelect}
+         FROM free_plugs p JOIN vpn_servers s ON s.id = p.server_id${workspaceClause} ORDER BY p.created_at DESC`;
       try {
-        const [result] = await getPool().execute<RowDataPacket[]>(
-          `SELECT p.id, p.name, p.server_id AS serverId, s.name AS serverName, s.protocol, s.active AS serverActive,
-                  p.days, CAST(p.data_limit_gb AS CHAR) AS dataLimitGb, CAST(p.daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(p.weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(p.monthly_limit_bytes AS CHAR) AS monthlyLimitBytes, p.note, p.speed_tier AS speedTier,
-                  s.server_message AS serverMessage, p.active, p.created_at AS createdAt,
-                  CAST(COALESCE((SELECT SUM(u.download_bytes) + SUM(u.upload_bytes) FROM free_plug_usage_sessions u WHERE u.free_plug_id = p.id), 0) AS CHAR) AS usedBytes,
-                  CAST(COALESCE((SELECT SUM(u.download_bytes) + SUM(u.upload_bytes) FROM free_plug_usage_sessions u WHERE u.free_plug_id = p.id AND u.updated_at >= ?), 0) AS CHAR) AS weeklyUsedBytes
-           FROM free_plugs p JOIN vpn_servers s ON s.id = p.server_id ORDER BY p.created_at DESC`, [weekStart],
-        );
+        const [result] = await getPool().execute<RowDataPacket[]>(sql, [...(usageAvailable ? [weekStart, weekStart] : []), ...(role !== "owner" ? [user.id] : [])]);
         rows = result;
+        break;
       } catch (error) {
-        if (!isMissingFreePlugUsageTable(error)) throw error;
-        usageAvailable = false;
-        const [result] = await getPool().query<RowDataPacket[]>(
-          `SELECT p.id, p.name, p.server_id AS serverId, s.name AS serverName, s.protocol, s.active AS serverActive,
-                  p.days, CAST(p.data_limit_gb AS CHAR) AS dataLimitGb, CAST(p.daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(p.weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(p.monthly_limit_bytes AS CHAR) AS monthlyLimitBytes, p.note, p.speed_tier AS speedTier,
-                  s.server_message AS serverMessage, p.active, p.created_at AS createdAt,
-                  CAST('0' AS CHAR) AS usedBytes, CAST('0' AS CHAR) AS weeklyUsedBytes
-           FROM free_plugs p JOIN vpn_servers s ON s.id = p.server_id ORDER BY p.created_at DESC`,
-        );
-        rows = result;
+        if (hasDurationSeconds && isMissingDurationSecondsColumn(error)) {
+          hasDurationSeconds = false;
+          continue;
+        }
+        if (usageAvailable && isMissingFreePlugUsageTable(error)) {
+          usageAvailable = false;
+          continue;
+        }
+        throw error;
       }
     }
+    if (!rows!) throw new Error("Could not read TWEAKS records.");
     const ids = rows.map((row) => String(row.id));
     const serversByPlug = new Map<string, Array<{ serverId: string; serverName: string; protocol: string; active: boolean }>>();
     if (ids.length) {
@@ -209,48 +218,53 @@ export function registerManagementRoutes(router: Router): void {
     }) });
   }));
 
-  router.post("/admin/free-plugs", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.post("/admin/free-plugs", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const body = z.object({
       name: z.string().trim().min(1).max(120), serverId: uuidSchema.optional(), serverIds: z.array(uuidSchema).min(1).max(100).optional(),
-      days: z.coerce.number().int().min(1).max(36500), dataLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).optional(),
+      days: z.coerce.number().int().min(1).max(36500).optional(), durationSeconds: z.coerce.number().int().min(1).max(3153600000).optional(), dataLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).optional(),
       dataLimitGb: z.coerce.number().finite().positive().max(1000000).optional(), dailyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), weeklyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), monthlyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), note: freePlugNoteSchema,
       speedTier: z.enum(["FAST", "SLOW"]).default("FAST"),
-    }).refine((value) => value.serverId || value.serverIds?.length, "Select one or more servers.").safeParse(req.body);
+    }).refine((value) => (value.serverId || value.serverIds?.length) && (value.durationSeconds !== undefined || value.days !== undefined), "Select server(s) and duration.").safeParse(req.body);
     if (!body.success) { res.status(400).json({ error: "invalid_request", details: body.error.flatten() }); return; }
     const serverIds = uniqueServerIds(body.data.serverIds, body.data.serverId);
     if (!serverIds.length || serverIds.length !== (body.data.serverIds?.length ?? serverIds.length)) { res.status(400).json({ error: "invalid_server_selection" }); return; }
+    const durationSeconds = body.data.durationSeconds ?? body.data.days! * 86400;
+    const durationDays = Math.ceil(durationSeconds / 86400);
     const limitBytes = requestedDataLimitBytes(body.data, MAX_TWEAK_LIMIT_BYTES);
     if (!limitBytes) { res.status(400).json({ error: "invalid_data_limit" }); return; }
     const user = actor(res), id = randomUUID(), connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
+      const serverWorkspace = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
       const [servers] = await connection.execute<RowDataPacket[]>(
-        `SELECT id, protocol FROM vpn_servers WHERE id IN (${serverIds.map(() => "?").join(",")}) AND active = TRUE FOR UPDATE`, serverIds,
+        `SELECT id, protocol FROM vpn_servers WHERE id IN (${serverIds.map(() => "?").join(",")}) AND active = TRUE${serverWorkspace} FOR UPDATE`, [...serverIds, ...(serverWorkspace ? [user.id] : [])],
       );
       if (servers.length !== serverIds.length) { await connection.rollback(); res.status(400).json({ error: "server_not_available" }); return; }
       if (servers.some((server) => !TWEAK_SERVER_PROTOCOLS.includes(String(server.protocol) as typeof TWEAK_SERVER_PROTOCOLS[number]))) { await connection.rollback(); res.status(400).json({ error: "tweak_requires_supported_server" }); return; }
       await connection.execute(
-        "INSERT INTO free_plugs (id, name, server_id, days, data_limit_gb, daily_limit_bytes, weekly_limit_bytes, monthly_limit_bytes, note, speed_tier, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [id, body.data.name, serverIds[0], body.data.days, bytesToDecimalGb(limitBytes), body.data.dailyLimitBytes ?? null, body.data.weeklyLimitBytes ?? null, body.data.monthlyLimitBytes ?? null, body.data.note, body.data.speedTier, user.id],
+        "INSERT INTO free_plugs (id, name, server_id, days, duration_seconds, data_limit_gb, daily_limit_bytes, weekly_limit_bytes, monthly_limit_bytes, note, speed_tier, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [id, body.data.name, serverIds[0], durationDays, durationSeconds, bytesToDecimalGb(limitBytes), body.data.dailyLimitBytes ?? null, body.data.weeklyLimitBytes ?? null, body.data.monthlyLimitBytes ?? null, body.data.note, body.data.speedTier, user.id],
       );
       for (const [displayOrder, serverId] of serverIds.entries()) await connection.execute(
         "INSERT INTO free_plug_servers (free_plug_id, server_id, display_order) VALUES (?, ?, ?)", [id, serverId, displayOrder],
       );
-      await audit(connection, user.id, "tweak.created", { id, name: body.data.name, serverIds, days: body.data.days, dataLimitBytes: limitBytes.toString() });
-      await connection.commit(); res.status(201).json({ id, name: body.data.name, serverIds, days: body.data.days, dataLimitBytes: limitBytes.toString(), active: true });
-    } catch (error) { await connection.rollback().catch(() => undefined); if ((error as { code?: string })?.code === "ER_DUP_ENTRY") { res.status(409).json({ error: "tweak_name_already_exists" }); return; } throw error; } finally { connection.release(); }
+      await audit(connection, user.id, "tweak.created", { id, name: body.data.name, serverIds, days: durationDays, durationSeconds, dataLimitBytes: limitBytes.toString() });
+      await connection.commit(); res.status(201).json({ id, name: body.data.name, serverIds, days: durationDays, durationSeconds, dataLimitBytes: limitBytes.toString(), active: true });
+    } catch (error) { await connection.rollback().catch(() => undefined); if (isMissingDurationSecondsColumn(error)) { res.status(503).json({ error: "exact_duration_migration_required", message: "TWEAKS exact expiry is unavailable until migration 018 is applied." }); return; } if ((error as { code?: string })?.code === "ER_DUP_ENTRY") { res.status(409).json({ error: "tweak_name_already_exists" }); return; } throw error; } finally { connection.release(); }
   }));
 
-  router.put("/admin/free-plugs/:id", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.put("/admin/free-plugs/:id", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res); const params = z.object({ id: uuidSchema }).safeParse(req.params);
     const body = z.object({
       name: z.string().trim().min(1).max(120), serverId: uuidSchema.optional(), serverIds: z.array(uuidSchema).min(1).max(100).optional(),
-      days: z.coerce.number().int().min(1).max(36500), dataLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).optional(),
+      days: z.coerce.number().int().min(1).max(36500).optional(), durationSeconds: z.coerce.number().int().min(1).max(3153600000).optional(), dataLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).optional(),
       dataLimitGb: z.coerce.number().finite().positive().max(1000000).optional(), dailyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), weeklyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), monthlyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), active: freePlugActiveSchema,
       note: freePlugNoteSchema, speedTier: z.enum(["FAST", "SLOW"]).default("FAST"),
-    }).refine((value) => value.serverId || value.serverIds?.length, "Select one or more servers.").safeParse(req.body);
+    }).refine((value) => (value.serverId || value.serverIds?.length) && (value.durationSeconds !== undefined || value.days !== undefined), "Select server(s) and duration.").safeParse(req.body);
     if (!params.success || !body.success) { res.status(400).json({ error: "invalid_request" }); return; }
+    const durationSeconds = body.data.durationSeconds ?? body.data.days! * 86400;
+    const durationDays = Math.ceil(durationSeconds / 86400);
     const serverIds = uniqueServerIds(body.data.serverIds, body.data.serverId);
     if (!serverIds.length || serverIds.length !== (body.data.serverIds?.length ?? serverIds.length)) { res.status(400).json({ error: "invalid_server_selection" }); return; }
     const limitBytes = requestedDataLimitBytes(body.data, MAX_TWEAK_LIMIT_BYTES);
@@ -258,29 +272,32 @@ export function registerManagementRoutes(router: Router): void {
     const user = actor(res), connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
-      const [plugs] = await connection.execute<RowDataPacket[]>("SELECT id, name FROM free_plugs WHERE id = ? FOR UPDATE", [params.data.id]);
+      const plugWorkspace = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+      const [plugs] = await connection.execute<RowDataPacket[]>(`SELECT id, name FROM free_plugs WHERE id = ?${plugWorkspace} FOR UPDATE`, [params.data.id, ...(plugWorkspace ? [user.id] : [])]);
       if (!plugs[0]) { await connection.rollback(); res.status(404).json({ error: "tweak_not_found" }); return; }
       const [oldLinks] = await connection.execute<RowDataPacket[]>("SELECT server_id AS serverId FROM free_plug_servers WHERE free_plug_id = ?", [params.data.id]);
       const existingIds = new Set(oldLinks.map((link) => String(link.serverId)));
+      const serverWorkspace = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
       const [servers] = await connection.execute<RowDataPacket[]>(
-        `SELECT id, protocol, active FROM vpn_servers WHERE id IN (${serverIds.map(() => "?").join(",")}) FOR UPDATE`, serverIds,
+        `SELECT id, protocol, active FROM vpn_servers WHERE id IN (${serverIds.map(() => "?").join(",")})${serverWorkspace} FOR UPDATE`, [...serverIds, ...(serverWorkspace ? [user.id] : [])],
       );
       if (servers.length !== serverIds.length || servers.some((server) => !TWEAK_SERVER_PROTOCOLS.includes(String(server.protocol) as typeof TWEAK_SERVER_PROTOCOLS[number]) || (Number(server.active) !== 1 && !existingIds.has(String(server.id))))) {
         await connection.rollback(); res.status(400).json({ error: "server_not_available" }); return;
       }
       await connection.execute(
-        "UPDATE free_plugs SET name = ?, server_id = ?, days = ?, data_limit_gb = ?, daily_limit_bytes = ?, weekly_limit_bytes = ?, monthly_limit_bytes = ?, active = ?, note = ?, speed_tier = ? WHERE id = ?",
-        [body.data.name, serverIds[0], body.data.days, bytesToDecimalGb(limitBytes), body.data.dailyLimitBytes ?? null, body.data.weeklyLimitBytes ?? null, body.data.monthlyLimitBytes ?? null, body.data.active, body.data.note, body.data.speedTier, params.data.id],
+        "UPDATE free_plugs SET name = ?, server_id = ?, days = ?, duration_seconds = ?, data_limit_gb = ?, daily_limit_bytes = ?, weekly_limit_bytes = ?, monthly_limit_bytes = ?, active = ?, note = ?, speed_tier = ? WHERE id = ?",
+        [body.data.name, serverIds[0], durationDays, durationSeconds, bytesToDecimalGb(limitBytes), body.data.dailyLimitBytes ?? null, body.data.weeklyLimitBytes ?? null, body.data.monthlyLimitBytes ?? null, body.data.active, body.data.note, body.data.speedTier, params.data.id],
       );
       await connection.execute("DELETE FROM free_plug_servers WHERE free_plug_id = ?", [params.data.id]);
       for (const [displayOrder, serverId] of serverIds.entries()) await connection.execute(
         "INSERT INTO free_plug_servers (free_plug_id, server_id, display_order) VALUES (?, ?, ?)", [params.data.id, serverId, displayOrder],
       );
-      await audit(connection, user.id, "tweak.updated", { id: params.data.id, previousName: plugs[0].name, name: body.data.name, serverIds, days: body.data.days, dataLimitBytes: limitBytes.toString(), active: body.data.active });
+      await audit(connection, user.id, "tweak.updated", { id: params.data.id, previousName: plugs[0].name, name: body.data.name, serverIds, days: durationDays, durationSeconds, dataLimitBytes: limitBytes.toString(), active: body.data.active });
       await connection.commit();
-      res.json({ id: params.data.id, name: body.data.name, serverIds, days: body.data.days, dataLimitBytes: limitBytes.toString(), active: body.data.active });
+      res.json({ id: params.data.id, name: body.data.name, serverIds, days: durationDays, durationSeconds, dataLimitBytes: limitBytes.toString(), active: body.data.active });
     } catch (error) {
       await connection.rollback().catch(() => undefined);
+      if (isMissingDurationSecondsColumn(error)) { res.status(503).json({ error: "exact_duration_migration_required", message: "TWEAKS exact expiry is unavailable until migration 018 is applied." }); return; }
       if ((error as { code?: string })?.code === "ER_DUP_ENTRY") { res.status(409).json({ error: "tweak_name_already_exists" }); return; }
       throw error;
     } finally { connection.release(); }
@@ -295,37 +312,42 @@ export function registerManagementRoutes(router: Router): void {
     const user = actor(res), connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute<RowDataPacket[]>("SELECT id, name, days, CAST(data_limit_gb AS CHAR) AS dataLimitGb FROM free_plugs WHERE id = ? FOR UPDATE", [params.data.id]);
+      const plugWorkspace = res.locals.adminRole === "owner" ? "" : " AND created_by_user_id = ?";
+      const [rows] = await connection.execute<RowDataPacket[]>(`SELECT id, name, days, duration_seconds AS durationSeconds, CAST(data_limit_gb AS CHAR) AS dataLimitGb FROM free_plugs WHERE id = ?${plugWorkspace} FOR UPDATE`, [params.data.id, ...(plugWorkspace ? [user.id] : [])]);
       if (!rows[0]) { await connection.rollback(); res.status(404).json({ error: "tweak_not_found" }); return; }
       const days = Number(rows[0].days) + body.data.daysDelta;
+      const durationSeconds = Number(rows[0].durationSeconds ?? Number(rows[0].days) * 86400) + body.data.daysDelta * 86400;
       let limit: bigint;
       try { limit = applyByteDelta(decimalGbToBytes(String(rows[0].dataLimitGb)).toString(), body.data.dataDeltaBytes) ? BigInt(applyByteDelta(decimalGbToBytes(String(rows[0].dataLimitGb)).toString(), body.data.dataDeltaBytes)) : 0n; }
       catch { await connection.rollback(); res.status(400).json({ error: "data_limit_would_be_invalid" }); return; }
-      if (days < 1 || days > 36500 || limit < 1n || limit > MAX_TWEAK_LIMIT_BYTES) { await connection.rollback(); res.status(400).json({ error: "adjustment_out_of_range" }); return; }
-      await connection.execute("UPDATE free_plugs SET days = ?, data_limit_gb = ? WHERE id = ?", [days, bytesToDecimalGb(limit), params.data.id]);
+      if (days < 1 || days > 36500 || durationSeconds < 1 || limit < 1n || limit > MAX_TWEAK_LIMIT_BYTES) { await connection.rollback(); res.status(400).json({ error: "adjustment_out_of_range" }); return; }
+      await connection.execute("UPDATE free_plugs SET days = ?, duration_seconds = ?, data_limit_gb = ? WHERE id = ?", [days, durationSeconds, bytesToDecimalGb(limit), params.data.id]);
       await audit(connection, user.id, "tweak.allowance_adjusted", { id: params.data.id, name: rows[0].name, daysDelta: body.data.daysDelta, previousDays: Number(rows[0].days), days, dataDeltaBytes: body.data.dataDeltaBytes, dataLimitBytes: limit.toString() });
       await connection.commit();
       res.json({ id: params.data.id, days, dataLimitBytes: limit.toString() });
-    } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
+    } catch (error) { await connection.rollback().catch(() => undefined); if (isMissingDurationSecondsColumn(error)) { res.status(503).json({ error: "exact_duration_migration_required", message: "TWEAKS exact expiry is unavailable until migration 018 is applied." }); return; } throw error; }
     finally { connection.release(); }
   }));
 
-  router.delete("/admin/free-plugs/:id", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.delete("/admin/free-plugs/:id", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res); const params = z.object({ id: uuidSchema }).safeParse(req.params); if (!params.success) { res.status(400).json({ error: "invalid_request" }); return; }
-    const [result] = await getPool().execute("DELETE FROM free_plugs WHERE id = ?", [params.data.id]); if (!(result as { affectedRows?: number }).affectedRows) { res.status(404).json({ error: "free_plug_not_found" }); return; } res.json({ id: params.data.id, deleted: true });
+    const user = actor(res), workspaceClause = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+    const [result] = await getPool().execute(`DELETE FROM free_plugs WHERE id = ?${workspaceClause}`, [params.data.id, ...(workspaceClause ? [user.id] : [])]); if (!(result as { affectedRows?: number }).affectedRows) { res.status(404).json({ error: "free_plug_not_found" }); return; } res.json({ id: params.data.id, deleted: true });
   }));
   router.get("/admin/servers", requireAdmin, wrap(async (_req, res) => {
     noStore(res);
-    const owner = res.locals.adminRole === "owner";
+    const role = String(res.locals.adminRole ?? ""), user = actor(res);
+    const scopeClause = role === "owner" ? "" : role === "super_admin" ? "WHERE created_by_user_id = ?" : "WHERE active = TRUE AND id IN (SELECT server_id FROM admin_server_access WHERE admin_user_id = ?)";
     const [rows] = await getPool().execute<RowDataPacket[]>(
       `SELECT id, name, protocol, active, CAST(daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(monthly_limit_bytes AS CHAR) AS monthlyLimitBytes, speed_tier AS speedTier, server_message AS serverMessage, created_at AS createdAt
-       FROM vpn_servers ${owner ? "" : "WHERE active = TRUE"}
+       FROM vpn_servers ${scopeClause}
        ORDER BY active DESC, name ASC`,
+      role === "super_admin" || role === "admin" ? [user.id] : [],
     );
     res.json({ servers: rows });
   }));
 
-  router.put("/admin/servers/:id/limits", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.put("/admin/servers/:id/limits", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ id: uuidSchema }).safeParse(req.params);
     const body = z.object({ dailyLimitBytes: z.string().regex(/^(?:0|[1-9]\d{0,29})$/).nullable(), weeklyLimitBytes: z.string().regex(/^(?:0|[1-9]\d{0,29})$/).nullable(), monthlyLimitBytes: z.string().regex(/^(?:0|[1-9]\d{0,29})$/).nullable() }).partial().safeParse(req.body);
@@ -335,9 +357,10 @@ export function registerManagementRoutes(router: Router): void {
     const connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute<RowDataPacket[]>("SELECT id FROM vpn_servers WHERE id = ? FOR UPDATE", [params.data.id]);
+      const scopeClause = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+      const [rows] = await connection.execute<RowDataPacket[]>(`SELECT id FROM vpn_servers WHERE id = ?${scopeClause} FOR UPDATE`, [params.data.id, ...(scopeClause ? [actor(res).id] : [])]);
       if (!rows[0]) { await connection.rollback(); res.status(404).json({ error: "server_not_found" }); return; }
-      await connection.execute(`UPDATE vpn_servers SET ${fields.join(", ")} WHERE id = ?`, [...values, params.data.id]);
+      await connection.execute(`UPDATE vpn_servers SET ${fields.join(", ")} WHERE id = ?${scopeClause}`, [...values, params.data.id, ...(scopeClause ? [actor(res).id] : [])]);
       await audit(connection, actor(res).id, "server.period_limits_updated", { serverId: params.data.id, ...body.data });
       await connection.commit();
       res.json({ id: params.data.id, ...body.data });
@@ -355,13 +378,14 @@ export function registerManagementRoutes(router: Router): void {
       res.status(update.reason === "owner_required" ? 403 : 400).json({ error: update.reason === "owner_required" ? "owner_required" : "invalid_request" });
       return;
     }
-    const [servers] = await getPool().execute<RowDataPacket[]>("SELECT id FROM vpn_servers WHERE id = ? LIMIT 1", [params.data.id]);
+    const scopeClause = role === "super_admin" ? " AND created_by_user_id = ?" : role === "admin" ? " AND id IN (SELECT server_id FROM admin_server_access WHERE admin_user_id = ?)" : "";
+    const [servers] = await getPool().execute<RowDataPacket[]>(`SELECT id FROM vpn_servers WHERE id = ?${scopeClause} LIMIT 1`, [params.data.id, ...(scopeClause ? [actor(res).id] : [])]);
     if (!servers[0]) { res.status(404).json({ error: "server_not_found" }); return; }
     const fields: string[] = [];
     const values: unknown[] = [];
     if (update.value.speedTier !== undefined) { fields.push("speed_tier = ?"); values.push(update.value.speedTier); }
     if (update.value.serverMessage !== undefined) { fields.push("server_message = ?"); values.push(update.value.serverMessage); }
-    await getPool().execute(`UPDATE vpn_servers SET ${fields.join(", ")} WHERE id = ?`, [...values, params.data.id]);
+    await getPool().execute(`UPDATE vpn_servers SET ${fields.join(", ")} WHERE id = ?${scopeClause}`, [...values, params.data.id, ...(scopeClause ? [actor(res).id] : [])]);
     await addAuditEvent({ actorUserId: actor(res).id, action: "server.display_updated", outcome: "success", details: {
       serverId: params.data.id,
       ...(update.value.speedTier !== undefined ? { speedTier: update.value.speedTier } : {}),
@@ -370,7 +394,7 @@ export function registerManagementRoutes(router: Router): void {
     res.json({ id: params.data.id, ...update.value });
   }));
 
-  router.post("/admin/servers", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.post("/admin/servers", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const input = z.object({
       name: z.string().trim().min(1).max(120),
@@ -411,17 +435,18 @@ export function registerManagementRoutes(router: Router): void {
     }
   }));
 
-  router.get("/admin/servers/:id/config", requireAdmin, requireOwner, wrap(async (req, res) => {
+  router.get("/admin/servers/:id/config", requireAdmin, requireWorkspaceOwner, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ id: uuidSchema }).safeParse(req.params);
     if (!params.success) { res.status(400).json({ error: "invalid_request" }); return; }
-    const [rows] = await getPool().execute<RowDataPacket[]>("SELECT name, protocol, configuration_ciphertext AS config FROM vpn_servers WHERE id = ? LIMIT 1", [params.data.id]);
+    const scopeClause = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+    const [rows] = await getPool().execute<RowDataPacket[]>(`SELECT name, protocol, configuration_ciphertext AS config FROM vpn_servers WHERE id = ?${scopeClause} LIMIT 1`, [params.data.id, ...(scopeClause ? [actor(res).id] : [])]);
     if (!rows[0]) { res.status(404).json({ error: "server_not_found" }); return; }
     try { res.json({ name: rows[0].name, protocol: rows[0].protocol, configuration: rows[0].config ? decryptServerConfig(rows[0].config as string) : "{}" }); }
     catch { res.status(503).json({ error: "server_configuration_unavailable" }); }
   }));
 
-  router.put("/admin/servers/:id/config", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.put("/admin/servers/:id/config", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ id: uuidSchema }).safeParse(req.params);
     const body = z.object({ name: z.string().trim().min(1).max(120).optional(), configuration: z.string().min(2).max(50_000), dailyLimitBytes: z.string().regex(/^(?:0|[1-9]\d{0,29})$/).nullable().optional(), weeklyLimitBytes: z.string().regex(/^(?:0|[1-9]\d{0,29})$/).nullable().optional(), monthlyLimitBytes: z.string().regex(/^(?:0|[1-9]\d{0,29})$/).nullable().optional() }).safeParse(req.body);
@@ -440,13 +465,14 @@ export function registerManagementRoutes(router: Router): void {
     const connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute<RowDataPacket[]>("SELECT id, name, protocol FROM vpn_servers WHERE id = ? FOR UPDATE", [params.data.id]);
+      const scopeClause = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+      const [rows] = await connection.execute<RowDataPacket[]>(`SELECT id, name, protocol FROM vpn_servers WHERE id = ?${scopeClause} FOR UPDATE`, [params.data.id, ...(scopeClause ? [user.id] : [])]);
       const server = rows[0];
       if (!server) { await connection.rollback(); res.status(404).json({ error: "server_not_found" }); return; }
       const configError = serverConfigurationError(String(server.protocol), body.data.configuration);
       if (configError) { await connection.rollback(); res.status(400).json({ error: configError, message: serverConfigurationMessage(configError) }); return; }
       const name = body.data.name ?? String(server.name);
-      await connection.execute("UPDATE vpn_servers SET name = ?, configuration_ciphertext = ?, daily_limit_bytes = COALESCE(?, daily_limit_bytes), weekly_limit_bytes = COALESCE(?, weekly_limit_bytes), monthly_limit_bytes = COALESCE(?, monthly_limit_bytes) WHERE id = ?", [name, encrypted, body.data.dailyLimitBytes ?? null, body.data.weeklyLimitBytes ?? null, body.data.monthlyLimitBytes ?? null, params.data.id]);
+      await connection.execute(`UPDATE vpn_servers SET name = ?, configuration_ciphertext = ?, daily_limit_bytes = COALESCE(?, daily_limit_bytes), weekly_limit_bytes = COALESCE(?, weekly_limit_bytes), monthly_limit_bytes = COALESCE(?, monthly_limit_bytes) WHERE id = ?${scopeClause}`, [name, encrypted, body.data.dailyLimitBytes ?? null, body.data.weeklyLimitBytes ?? null, body.data.monthlyLimitBytes ?? null, params.data.id, ...(scopeClause ? [user.id] : [])]);
       await audit(connection, user.id, "server.updated", { serverId: params.data.id, previousName: server.name, name, protocol: server.protocol, dailyLimitBytes: body.data.dailyLimitBytes, weeklyLimitBytes: body.data.weeklyLimitBytes, monthlyLimitBytes: body.data.monthlyLimitBytes });
       await connection.commit();
       res.json({ id: params.data.id, name, protocol: server.protocol, saved: true });
@@ -457,7 +483,7 @@ export function registerManagementRoutes(router: Router): void {
     } finally { connection.release(); }
   }));
 
-  router.post("/admin/servers/:id/status", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.post("/admin/servers/:id/status", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ id: uuidSchema }).safeParse(req.params);
     const body = z.object({ active: z.boolean() }).safeParse(req.body);
@@ -469,14 +495,15 @@ export function registerManagementRoutes(router: Router): void {
     const connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute<RowDataPacket[]>("SELECT id, name, active FROM vpn_servers WHERE id = ? FOR UPDATE", [params.data.id]);
+      const scopeClause = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+      const [rows] = await connection.execute<RowDataPacket[]>(`SELECT id, name, active FROM vpn_servers WHERE id = ?${scopeClause} FOR UPDATE`, [params.data.id, ...(scopeClause ? [user.id] : [])]);
       const server = rows[0];
       if (!server) {
         await connection.rollback();
         res.status(404).json({ error: "server_not_found" });
         return;
       }
-      await connection.execute("UPDATE vpn_servers SET active = ? WHERE id = ?", [body.data.active, server.id]);
+      await connection.execute(`UPDATE vpn_servers SET active = ? WHERE id = ?${scopeClause}`, [body.data.active, server.id, ...(scopeClause ? [user.id] : [])]);
       await audit(connection, user.id, body.data.active ? "server.enabled" : "server.disabled", { serverId: server.id, name: server.name });
       await connection.commit();
       res.json({ id: server.id, active: body.data.active });
@@ -488,7 +515,7 @@ export function registerManagementRoutes(router: Router): void {
     }
   }));
 
-  router.delete("/admin/servers/:id", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.delete("/admin/servers/:id", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ id: uuidSchema }).safeParse(req.params);
     if (!params.success) { res.status(400).json({ error: "invalid_request" }); return; }
@@ -497,8 +524,8 @@ export function registerManagementRoutes(router: Router): void {
     try {
       await connection.beginTransaction();
       const [serverRows] = await connection.execute<RowDataPacket[]>(
-        "SELECT id, name FROM vpn_servers WHERE id = ? FOR UPDATE",
-        [params.data.id],
+        `SELECT id, name FROM vpn_servers WHERE id = ?${res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : ""} FOR UPDATE`,
+        [params.data.id, ...(res.locals.adminRole === "super_admin" ? [user.id] : [])],
       );
       const server = serverRows[0];
       if (!server) {
@@ -522,7 +549,8 @@ export function registerManagementRoutes(router: Router): void {
         });
         return;
       }
-      await connection.execute("DELETE FROM vpn_servers WHERE id = ?", [server.id]);
+      const scopeClause = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+      await connection.execute(`DELETE FROM vpn_servers WHERE id = ?${scopeClause}`, [server.id, ...(scopeClause ? [user.id] : [])]);
       await audit(connection, user.id, "server.deleted", { serverId: server.id, name: server.name });
       await connection.commit();
       res.json({ id: server.id, deleted: true });
@@ -542,15 +570,23 @@ export function registerManagementRoutes(router: Router): void {
     noStore(res);
     const weekStart = parseUsageWeekStart(req.query.weekStart);
     if (weekStart === null) { res.status(400).json({ error: "invalid_usage_week_start" }); return; }
-    const query = z.object({ ownerUserId: uuidSchema.optional() }).safeParse(req.query);
+    const query = z.object({ ownerUserId: uuidSchema.optional(), q: z.string().trim().max(100).optional() }).safeParse(req.query);
     if (!query.success) { res.status(400).json({ error: "invalid_owner_user_id" }); return; }
     const scope = await resolveCustomerCreatorId(String(res.locals.adminRole ?? ""), actor(res).id, query.data.ownerUserId);
     if ("error" in scope) { res.status(scope.error === "owner_access_required" ? 403 : 404).json({ error: scope.error }); return; }
     const [rows] = await getPool().execute<RowDataPacket[]>(
-      `SELECT c.id, c.name, c.device_id IS NOT NULL AS deviceLinked, c.server_id AS serverId, c.note,
+      `SELECT c.id, c.name, c.device_id IS NOT NULL AS deviceLinked, c.device_id AS deviceId, c.server_id AS serverId, c.note,
               c.expires_at AS expiresAt, CAST(c.data_limit_bytes AS CHAR) AS dataLimitBytes, CAST(s.daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(s.weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(s.monthly_limit_bytes AS CHAR) AS monthlyLimitBytes,
-              CAST(COALESCE((SELECT SUM(u.download_bytes) FROM customer_usage_sessions u WHERE u.customer_id = c.id AND u.updated_at >= ?), 0) AS CHAR) AS downloadBytes,
-              CAST(COALESCE((SELECT SUM(u.upload_bytes) FROM customer_usage_sessions u WHERE u.customer_id = c.id AND u.updated_at >= ?), 0) AS CHAR) AS uploadBytes,
+              CAST(COALESCE((SELECT SUM(t.download_bytes) FROM period_usage_totals t WHERE t.scope_type = 'customer_server'
+                AND t.customer_id = c.id AND t.period_type = 'daily' AND t.period_start >= DATE(?)
+                AND t.period_start < DATE_ADD(DATE(?), INTERVAL 7 DAY)), 0) AS CHAR) AS downloadBytes,
+              CAST(COALESCE((SELECT SUM(t.upload_bytes) FROM period_usage_totals t WHERE t.scope_type = 'customer_server'
+                AND t.customer_id = c.id AND t.period_type = 'daily' AND t.period_start >= DATE(?)
+                AND t.period_start < DATE_ADD(DATE(?), INTERVAL 7 DAY)), 0) AS CHAR) AS uploadBytes,
+              CAST(COALESCE((SELECT SUM(t.download_bytes) FROM period_usage_totals t WHERE t.scope_type = 'customer_server' AND t.customer_id = c.id AND t.period_type = 'daily' AND t.period_start = UTC_DATE()), 0) AS CHAR) AS todayDownloadBytes,
+              CAST(COALESCE((SELECT SUM(t.upload_bytes) FROM period_usage_totals t WHERE t.scope_type = 'customer_server' AND t.customer_id = c.id AND t.period_type = 'daily' AND t.period_start = UTC_DATE()), 0) AS CHAR) AS todayUploadBytes,
+              CAST(COALESCE((SELECT SUM(t.download_bytes) FROM period_usage_totals t WHERE t.scope_type = 'customer_server' AND t.customer_id = c.id AND t.period_type = 'daily' AND t.period_start BETWEEN DATE_SUB(UTC_DATE(), INTERVAL 6 DAY) AND UTC_DATE()), 0) AS CHAR) AS rollingSevenDaysDownloadBytes,
+              CAST(COALESCE((SELECT SUM(t.upload_bytes) FROM period_usage_totals t WHERE t.scope_type = 'customer_server' AND t.customer_id = c.id AND t.period_type = 'daily' AND t.period_start BETWEEN DATE_SUB(UTC_DATE(), INTERVAL 6 DAY) AND UTC_DATE()), 0) AS CHAR) AS rollingSevenDaysUploadBytes,
               CAST(COALESCE((SELECT SUM(u.download_bytes) FROM customer_usage_sessions u WHERE u.customer_id = c.id), 0) AS CHAR) AS lifetimeDownloadBytes,
               CAST(COALESCE((SELECT SUM(u.upload_bytes) FROM customer_usage_sessions u WHERE u.customer_id = c.id), 0) AS CHAR) AS lifetimeUploadBytes,
               c.last_seen_at AS lastSeenAt,
@@ -562,8 +598,9 @@ export function registerManagementRoutes(router: Router): void {
        FROM vpn_customers c
        JOIN vpn_servers s ON s.id = c.server_id
        WHERE c.created_by_user_id = ?
+         AND (? = '' OR c.name LIKE ? OR c.device_id LIKE ?)
        ORDER BY c.created_at DESC LIMIT 500`,
-      [weekStart, weekStart, scope.creatorId],
+      [weekStart, weekStart, weekStart, weekStart, scope.creatorId, query.data.q ?? "", `%${query.data.q ?? ""}%`, `%${query.data.q ?? ""}%`],
     );
     if (rows.length > 0) {
       const customerIds = rows.map((row) => row.id as string);
@@ -626,10 +663,11 @@ export function registerManagementRoutes(router: Router): void {
       serverId: uuidSchema,
       serverIds: z.array(uuidSchema).min(1).optional(),
       ownerUserId: uuidSchema.optional(),
-      expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      durationSeconds: z.coerce.number().int().min(1).max(3153600000).optional(),
       dataLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).optional(),
       dataLimitGb: z.coerce.number().finite().positive().max(100000).optional(), dailyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), weeklyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), monthlyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(),
-    }).refine((value) => value.dataLimitBytes !== undefined || value.dataLimitGb !== undefined).safeParse(req.body);
+    }).refine((value) => (value.durationSeconds !== undefined || value.expiresAt !== undefined) && (value.dataLimitBytes !== undefined || value.dataLimitGb !== undefined)).safeParse(req.body);
     if (!input.success) {
       res.status(400).json({ error: "invalid_request", details: input.error.flatten() });
       return;
@@ -639,9 +677,9 @@ export function registerManagementRoutes(router: Router): void {
       res.status(400).json({ error: "default_server_must_be_assigned" });
       return;
     }
-    const expiry = expiryFromDate(input.data.expiresAt);
+    const expiry = input.data.durationSeconds !== undefined ? new Date(Date.now() + input.data.durationSeconds * 1000) : expiryFromDate(input.data.expiresAt!);
     if (!expiry || expiry.getTime() <= Date.now()) {
-      res.status(400).json({ error: "expiry_date_must_be_today_or_later" });
+      res.status(400).json({ error: "invalid_duration_or_expiry" });
       return;
     }
     const [banned] = await getPool().execute<RowDataPacket[]>("SELECT device_id FROM banned_devices WHERE device_id = ? LIMIT 1", [input.data.deviceId]);
@@ -656,10 +694,12 @@ export function registerManagementRoutes(router: Router): void {
     const customerId = randomUUID();
     try {
       await connection.beginTransaction();
+      const serverWorkspace = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+      const adminRestriction = res.locals.adminRole === "admin" ? " AND id IN (SELECT server_id FROM admin_server_access WHERE admin_user_id = ?)" : "";
       const [servers] = await connection.execute<RowDataPacket[]>(
         `SELECT id, name, protocol FROM vpn_servers
-         WHERE id IN (${serverIds.map(() => "?").join(", ")}) AND active = TRUE FOR UPDATE`,
-        serverIds,
+         WHERE id IN (${serverIds.map(() => "?").join(", ")}) AND active = TRUE${serverWorkspace}${adminRestriction} FOR UPDATE`,
+        [...serverIds, ...(serverWorkspace ? [user.id] : []), ...(adminRestriction ? [user.id] : [])],
       );
       if (servers.length !== serverIds.length) {
         await connection.rollback();
@@ -683,7 +723,7 @@ export function registerManagementRoutes(router: Router): void {
         actorUserId: user.id,
         action: "customer.created",
         outcome: "success",
-        details: { customerId, name: input.data.name, deviceLinked: true, serverId: input.data.serverId, serverIds, serverName: defaultServer.name, expiresAt: expiry.toISOString(), dataLimitBytes },
+        details: { customerId, name: input.data.name, deviceLinked: true, serverId: input.data.serverId, serverIds, serverName: defaultServer.name, durationSeconds: input.data.durationSeconds ?? null, expiresAt: expiry.toISOString(), dataLimitBytes },
       }, connection);
       await connection.commit();
       res.status(201).json({
@@ -720,15 +760,16 @@ export function registerManagementRoutes(router: Router): void {
       serverId: uuidSchema,
       serverIds: z.array(uuidSchema).min(1).optional(),
       ownerUserId: uuidSchema.optional(),
-      expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      durationSeconds: z.coerce.number().int().min(1).max(3153600000).optional(),
       dataLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).optional(),
       dataLimitGb: z.coerce.number().finite().positive().max(100000).optional(), dailyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), weeklyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(), monthlyLimitBytes: z.string().regex(/^(?:0|[1-9]\d*)$/).nullable().optional(),
-    }).refine((value) => value.dataLimitBytes !== undefined || value.dataLimitGb !== undefined).safeParse(req.body);
+    }).refine((value) => (value.durationSeconds !== undefined || value.expiresAt !== undefined) && (value.dataLimitBytes !== undefined || value.dataLimitGb !== undefined)).safeParse(req.body);
     if (!params.success || !input.success) { res.status(400).json({ error: "invalid_request" }); return; }
     const serverIds = normalizeCustomerServerIds(input.data.serverId, input.data.serverIds);
     if (!serverIds) { res.status(400).json({ error: "default_server_must_be_assigned" }); return; }
-    const expiry = expiryFromDate(input.data.expiresAt);
-    if (!expiry) { res.status(400).json({ error: "invalid_expiry_date" }); return; }
+    const expiry = input.data.durationSeconds !== undefined ? new Date(Date.now() + input.data.durationSeconds * 1000) : expiryFromDate(input.data.expiresAt!);
+    if (!expiry || expiry.getTime() <= Date.now()) { res.status(400).json({ error: "invalid_duration_or_expiry" }); return; }
     const dataLimit = requestedDataLimitBytes(input.data, MAX_CUSTOMER_LIMIT_BYTES);
     if (!dataLimit) { res.status(400).json({ error: "invalid_data_limit" }); return; }
     const dataLimitBytes = dataLimit.toString();
@@ -745,10 +786,12 @@ export function registerManagementRoutes(router: Router): void {
       const customer = rows[0];
       if (!customer) { await connection.rollback(); res.status(404).json({ error: "customer_not_found" }); return; }
       if (!input.data.deviceId && !customer.device_id) { await connection.rollback(); res.status(400).json({ error: "customer_device_id_required" }); return; }
+      const serverWorkspace = res.locals.adminRole === "super_admin" ? " AND created_by_user_id = ?" : "";
+      const adminRestriction = res.locals.adminRole === "admin" ? " AND id IN (SELECT server_id FROM admin_server_access WHERE admin_user_id = ?)" : "";
       const [servers] = await connection.execute<RowDataPacket[]>(
         `SELECT id, name, protocol FROM vpn_servers
-         WHERE id IN (${serverIds.map(() => "?").join(", ")}) AND active = TRUE FOR UPDATE`,
-        serverIds,
+         WHERE id IN (${serverIds.map(() => "?").join(", ")}) AND active = TRUE${serverWorkspace}${adminRestriction} FOR UPDATE`,
+        [...serverIds, ...(serverWorkspace ? [user.id] : []), ...(adminRestriction ? [user.id] : [])],
       );
       if (servers.length !== serverIds.length) { await connection.rollback(); res.status(400).json({ error: "server_not_available" }); return; }
       const defaultServer = servers.find((server) => server.id === input.data.serverId)!;
@@ -912,22 +955,30 @@ export function registerManagementRoutes(router: Router): void {
     const user = actor(res);
     const senderRole = res.locals.adminRole === "owner" ? "owner" : "admin";
     if (!broadcastAudienceAllowedForRole(senderRole, body.data.audience)) { res.status(403).json({ error: "owner_access_required" }); return; }
-    const scope = await resolveCustomerCreatorId(senderRole, user.id, body.data.ownerUserId);
-    if ("error" in scope) { res.status(scope.error === "owner_access_required" ? 403 : 404).json({ error: scope.error }); return; }
+    const allWorkspaces = broadcastUsesAllCustomerWorkspaces(body.data.audience);
+    if (allWorkspaces && body.data.ownerUserId) { res.status(400).json({ error: "workspace_scope_not_allowed_for_all_users" }); return; }
+    let customerCreatorId: string | null = null;
+    if (!allWorkspaces) {
+      const scope = await resolveCustomerCreatorId(String(res.locals.adminRole ?? ""), user.id, body.data.ownerUserId);
+      if ("error" in scope) { res.status(scope.error === "owner_access_required" ? 403 : 404).json({ error: scope.error }); return; }
+      customerCreatorId = scope.creatorId;
+    }
     const connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
       let customerRecipientCount = 0;
       let activePublicPlugCount = 0;
       if (broadcastWritesCustomers(body.data.audience)) {
+        const creatorFilter = allWorkspaces ? "" : " AND c.created_by_user_id = ?";
+        const params = [user.id, senderRole, body.data.message, ...(customerCreatorId ? [customerCreatorId] : [])];
         const [result] = await connection.execute(
           `INSERT INTO customer_messages (id, customer_id, sender_user_id, sender_role, message_text)
            SELECT UUID(), c.id, ?, ?, ?
            FROM vpn_customers c
            JOIN vpn_servers s ON s.id = c.server_id AND s.active = TRUE
            WHERE c.device_id IS NOT NULL AND c.active = TRUE AND c.expires_at > UTC_TIMESTAMP(3)
-             AND c.created_by_user_id = ?`,
-          [user.id, senderRole, body.data.message, scope.creatorId],
+             ${creatorFilter}`,
+          params,
         );
         customerRecipientCount = (result as { affectedRows?: number }).affectedRows ?? 0;
       }
@@ -1008,37 +1059,73 @@ export function registerManagementRoutes(router: Router): void {
     }
   }));
 
-  router.get("/admin/team", requireAdmin, requireOwner, wrap(async (_req, res) => {
+  router.get("/admin/team", requireAdmin, requireWorkspaceOwner, wrap(async (_req, res) => {
     noStore(res);
-    const [accounts] = await getPool().query<RowDataPacket[]>(
+    const user = actor(res), role = String(res.locals.adminRole ?? "");
+    const scopeClause = role === "super_admin" ? "WHERE p.created_by_user_id = ? AND a.role = 'admin'" : "";
+    const [accounts] = await getPool().execute<RowDataPacket[]>(
       `SELECT p.user_id AS userId,
               CASE WHEN p.access_code_hash IS NOT NULL THEN COALESCE(NULLIF(u.display_name, ''), CONCAT('Admin ', RIGHT(p.user_id, 8))) ELSE p.username END AS username,
               p.access_code_hash IS NOT NULL AS codeLogin, p.active AS credentialActive, a.role, a.active AS accountActive, p.created_at AS createdAt
        FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id
        LEFT JOIN app_users u ON u.id = p.user_id
+       ${scopeClause}
        ORDER BY FIELD(a.role, 'owner', 'admin'), p.username`,
+      role === "super_admin" ? [user.id] : [],
     );
-    res.json({ accounts });
+    const ids = accounts.filter((account) => account.role === "admin").map((account) => String(account.userId));
+    const accessRows = ids.length ? (await getPool().execute<RowDataPacket[]>(`SELECT admin_user_id AS userId, server_id AS serverId FROM admin_server_access WHERE admin_user_id IN (${ids.map(() => "?").join(",")})`, ids))[0] : [];
+    const byAdmin = new Map<string, string[]>();
+    for (const row of accessRows) byAdmin.set(String(row.userId), [...(byAdmin.get(String(row.userId)) ?? []), String(row.serverId)]);
+    res.json({ accounts: accounts.map((account) => ({ ...account, serverIds: byAdmin.get(String(account.userId)) ?? [] })) });
   }));
 
-  router.post("/admin/team", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.post("/admin/team/:userId/servers", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
-    const body = z.object({ name: z.string().trim().min(1).max(120) }).safeParse(req.body);
-    if (!body.success) { res.status(400).json({ error: "invalid_admin_name", message: "Enter the Admin's name before generating an access code." }); return; }
-    const owner = actor(res); const userId = randomUUID();
-    const username = `admin-${userId.slice(0, 8)}`;
-    const accessCode = `NEXUS-${randomBytes(18).toString("hex").toUpperCase()}`;
-    const accessCodeHash = sha256(accessCode);
-    const passwordHash = await hashPanelPassword(randomBytes(32).toString("base64url"));
+    const params = z.object({ userId: uuidSchema }).safeParse(req.params);
+    const body = z.object({ serverIds: z.array(uuidSchema).max(100) }).strict().safeParse(req.body);
+    if (!params.success || !body.success || new Set(body.data.serverIds).size !== body.data.serverIds.length) { res.status(400).json({ error: "invalid_server_access" }); return; }
+    const owner = actor(res), connection = await getPool().getConnection();
+    try {
+      await connection.beginTransaction();
+      const [targets] = await connection.execute<RowDataPacket[]>("SELECT a.role FROM admin_users a JOIN panel_credentials p ON p.user_id = a.user_id WHERE a.user_id = ? FOR UPDATE", [params.data.userId]);
+      if (!targets[0] || targets[0].role !== "admin") { await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return; }
+      if (body.data.serverIds.length) {
+        const [available] = await connection.execute<RowDataPacket[]>(`SELECT id FROM vpn_servers WHERE active = TRUE AND id IN (${body.data.serverIds.map(() => "?").join(",")}) FOR UPDATE`, body.data.serverIds);
+        if (available.length !== body.data.serverIds.length) { await connection.rollback(); res.status(400).json({ error: "server_not_available" }); return; }
+      }
+      await connection.execute("DELETE FROM admin_server_access WHERE admin_user_id = ?", [params.data.userId]);
+      for (const serverId of body.data.serverIds) await connection.execute("INSERT INTO admin_server_access (admin_user_id, server_id) VALUES (?, ?)", [params.data.userId, serverId]);
+      await audit(connection, owner.id, "admin.server_access_updated", { adminUserId: params.data.userId, serverIds: body.data.serverIds });
+      await connection.commit();
+      res.json({ userId: params.data.userId, serverIds: body.data.serverIds });
+    } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
+    finally { connection.release(); }
+  }));
+
+  router.post("/admin/team", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
+    noStore(res);
+    const currentRole = String(res.locals.adminRole ?? "");
+    const body = z.object({ role: z.enum(["admin", "super_admin"]).optional(), name: z.string().trim().min(1).max(120), username: z.string().trim().min(3).max(64).regex(/^[A-Za-z0-9._-]+$/).optional(), password: z.string().min(12).max(1024).optional() }).strict().safeParse(req.body);
+    if (!body.success) { res.status(400).json({ error: "invalid_admin_account", message: "Enter a valid display name; Super Admins need a username and a password of at least 12 characters." }); return; }
+    const targetRole = body.data.role ?? "admin";
+    if ((currentRole === "super_admin" && targetRole !== "admin") || (targetRole === "super_admin" && currentRole !== "owner")) { res.status(403).json({ error: "owner_access_required" }); return; }
+    if (targetRole === "super_admin" && (!body.data.username || !body.data.password)) { res.status(400).json({ error: "username_and_password_required" }); return; }
+    if (targetRole === "admin" && (body.data.username !== undefined || body.data.password !== undefined)) { res.status(400).json({ error: "admin_uses_access_code" }); return; }
+    const creator = actor(res); const userId = randomUUID();
+    const username = targetRole === "super_admin" ? body.data.username!.trim().toLowerCase() : `admin-${userId.slice(0, 8)}`;
+    const accessCode = targetRole === "admin" ? `NEXUS-${randomBytes(18).toString("hex").toUpperCase()}` : null;
+    const accessCodeHash = accessCode ? sha256(accessCode) : null;
+    const passwordHash = await hashPanelPassword(targetRole === "super_admin" ? body.data.password! : randomBytes(32).toString("base64url"));
     const connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
       await connection.execute("INSERT INTO app_users (id, open_id, email, display_name) VALUES (?, ?, NULL, ?)", [userId, `panel:${userId}`, body.data.name]);
-      await connection.execute("INSERT INTO admin_users (user_id, role, active) VALUES (?, 'admin', TRUE)", [userId]);
-      await connection.execute("INSERT INTO panel_credentials (user_id, username, password_hash, access_code_hash, active, created_by_user_id) VALUES (?, ?, ?, ?, TRUE, ?)", [userId, username, passwordHash, accessCodeHash, owner.id]);
-      await audit(connection, owner.id, "admin.account_created", { userId, name: body.data.name, loginType: "access_code" });
+      await connection.execute("INSERT INTO admin_users (user_id, role, active) VALUES (?, ?, TRUE)", [userId, targetRole]);
+      await connection.execute("INSERT INTO panel_credentials (user_id, username, password_hash, access_code_hash, active, created_by_user_id) VALUES (?, ?, ?, ?, TRUE, ?)", [userId, username, passwordHash, accessCodeHash, creator.id]);
+      await audit(connection, creator.id, targetRole === "super_admin" ? "super_admin.account_created" : "admin.account_created", { userId, name: body.data.name, role: targetRole, loginType: targetRole === "admin" ? "access_code" : "password" });
       await connection.commit();
-      res.status(201).json({ userId, name: body.data.name, accessCode, role: "admin", active: true });
+      res.status(201).json({ userId, name: body.data.name, ...(accessCode ? { accessCode } : { username }), role: targetRole, active: true });
     } catch (error) {
       await connection.rollback().catch(() => undefined);
       if ((error as { code?: string }).code === "ER_DUP_ENTRY") { res.status(409).json({ error: "username_already_exists" }); return; }
@@ -1046,7 +1133,7 @@ export function registerManagementRoutes(router: Router): void {
     } finally { connection.release(); }
   }));
 
-  router.post("/admin/team/:userId/access-code", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.post("/admin/team/:userId/access-code", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ userId: uuidSchema }).safeParse(req.params);
     if (!params.success) { res.status(400).json({ error: "invalid_request" }); return; }
@@ -1055,10 +1142,10 @@ export function registerManagementRoutes(router: Router): void {
     try {
       await connection.beginTransaction();
       const [rows] = await connection.execute<RowDataPacket[]>(
-        "SELECT p.active AS credentialActive, a.role, a.active AS accountActive FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id WHERE p.user_id = ? FOR UPDATE",
+        "SELECT p.active AS credentialActive, p.created_by_user_id AS createdByUserId, a.role, a.active AS accountActive FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id WHERE p.user_id = ? FOR UPDATE",
         [params.data.userId],
       );
-      if (!rows[0] || rows[0].role !== "admin") { await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return; }
+      if (!rows[0] || rows[0].role !== "admin" || (res.locals.adminRole === "super_admin" && rows[0].createdByUserId !== owner.id)) { await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return; }
       if (!rows[0].credentialActive || !rows[0].accountActive) { await connection.rollback(); res.status(409).json({ error: "admin_account_inactive" }); return; }
       await connection.execute("UPDATE panel_credentials SET access_code_hash = ? WHERE user_id = ?", [sha256(accessCode), params.data.userId]);
       await connection.execute("DELETE FROM app_sessions WHERE user_id = ?", [params.data.userId]);
@@ -1069,29 +1156,32 @@ export function registerManagementRoutes(router: Router): void {
     finally { connection.release(); }
   }));
 
-  router.delete("/admin/team/:userId", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.delete("/admin/team/:userId", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ userId: uuidSchema }).safeParse(req.params);
     if (!params.success) { res.status(400).json({ error: "invalid_request" }); return; }
     const owner = actor(res), connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute<RowDataPacket[]>("SELECT p.username, p.active AS credentialActive, a.role, a.active AS accountActive FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id WHERE p.user_id = ? FOR UPDATE", [params.data.userId]);
-      if (!rows[0] || rows[0].role !== "admin") { await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return; }
-      if (rows[0].credentialActive || rows[0].accountActive) {
+      const [rows] = await connection.execute<RowDataPacket[]>("SELECT p.username, p.active AS credentialActive, p.created_by_user_id AS createdByUserId, a.role, a.active AS accountActive FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id WHERE p.user_id = ? FOR UPDATE", [params.data.userId]);
+      const directSuperAdminDelete = ownerMayDeleteSuperAdminDirectly(String(res.locals.adminRole ?? ""), rows[0]?.role);
+      const manageableRole = rows[0]?.role === "admin" || directSuperAdminDelete;
+      if (!rows[0] || !manageableRole || (res.locals.adminRole === "super_admin" && rows[0].createdByUserId !== owner.id)) { await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return; }
+      if ((rows[0].credentialActive || rows[0].accountActive) && !directSuperAdminDelete) {
         await connection.execute("UPDATE panel_credentials SET active = FALSE WHERE user_id = ?", [params.data.userId]);
-        await connection.execute("UPDATE admin_users SET active = FALSE WHERE user_id = ? AND role = 'admin'", [params.data.userId]);
+        await connection.execute("UPDATE admin_users SET active = FALSE WHERE user_id = ?", [params.data.userId]);
         await connection.execute("DELETE FROM app_sessions WHERE user_id = ?", [params.data.userId]);
         await audit(connection, owner.id, "admin.account_revoked", { username: String(rows[0].username), source: "legacy_delete_action" });
         await connection.commit();
         res.json({ userId: params.data.userId, deleted: false, revoked: true, active: false });
         return;
       }
+      if (directSuperAdminDelete) await connection.execute("UPDATE admin_users SET active = FALSE WHERE user_id = ?", [params.data.userId]);
       await connection.execute("DELETE FROM panel_credentials WHERE user_id = ?", [params.data.userId]);
       await connection.execute("DELETE FROM app_sessions WHERE user_id = ?", [params.data.userId]);
-      await audit(connection, owner.id, "admin.account_deleted", { userId: params.data.userId, username: String(rows[0].username), retainedCustomerHistory: true, loginCredentialsRemoved: true });
+      await audit(connection, owner.id, directSuperAdminDelete ? "super_admin.account_deleted" : "admin.account_deleted", { userId: params.data.userId, username: String(rows[0].username), retainedCustomerHistory: true, loginCredentialsRemoved: true });
       await connection.commit();
-      res.json({ userId: params.data.userId, deleted: true, retainedCustomerHistory: true });
+      res.json({ userId: params.data.userId, deleted: true, retainedCustomerHistory: true, retainedWorkspaceData: directSuperAdminDelete });
     } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
     finally { connection.release(); }
   }));
@@ -1159,20 +1249,61 @@ export function registerManagementRoutes(router: Router): void {
     }
   }));
 
-  router.post("/admin/team/:userId/revoke", requireAdmin, requireOwner, requireSameOrigin, wrap(async (req, res) => {
+  router.post("/admin/team/:userId/revoke", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
     noStore(res);
     const params = z.object({ userId: uuidSchema }).safeParse(req.params);
     if (!params.success) { res.status(400).json({ error: "invalid_request" }); return; }
     const owner = actor(res); const connection = await getPool().getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute<RowDataPacket[]>("SELECT p.username, a.role FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id WHERE p.user_id = ? FOR UPDATE", [params.data.userId]);
-      if (!rows[0] || rows[0].role !== "admin") { await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return; }
+      const [rows] = await connection.execute<RowDataPacket[]>("SELECT p.username, p.created_by_user_id AS createdByUserId, a.role FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id WHERE p.user_id = ? FOR UPDATE", [params.data.userId]);
+      const manageableRole = rows[0]?.role === "admin" || (res.locals.adminRole === "owner" && rows[0]?.role === "super_admin");
+      if (!rows[0] || !manageableRole || (res.locals.adminRole === "super_admin" && rows[0].createdByUserId !== owner.id)) { await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return; }
       await connection.execute("UPDATE panel_credentials SET active = FALSE WHERE user_id = ?", [params.data.userId]);
-      await connection.execute("UPDATE admin_users SET active = FALSE WHERE user_id = ? AND role = 'admin'", [params.data.userId]);
+      await connection.execute("UPDATE admin_users SET active = FALSE WHERE user_id = ?", [params.data.userId]);
       await connection.execute("DELETE FROM app_sessions WHERE user_id = ?", [params.data.userId]);
       await audit(connection, owner.id, "admin.account_revoked", { username: rows[0].username as string });
       await connection.commit(); res.json({ userId: params.data.userId, active: false });
+    } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
+    finally { connection.release(); }
+  }));
+
+  router.post("/admin/team/:userId/access", requireAdmin, requireWorkspaceOwner, requireSameOrigin, wrap(async (req, res) => {
+    noStore(res);
+    const params = z.object({ userId: uuidSchema }).safeParse(req.params);
+    const body = z.object({ active: z.boolean() }).strict().safeParse(req.body);
+    if (!params.success || !body.success) { res.status(400).json({ error: "invalid_request" }); return; }
+    const owner = actor(res), currentRole = String(res.locals.adminRole ?? "");
+    const connection = await getPool().getConnection();
+    let freshAccessCode: string | null = null;
+    try {
+      await connection.beginTransaction();
+      const [rows] = await connection.execute<RowDataPacket[]>(
+        `SELECT p.username, p.active AS credentialActive, p.created_by_user_id AS createdByUserId,
+                a.role, a.active AS accountActive
+         FROM panel_credentials p JOIN admin_users a ON a.user_id = p.user_id
+         WHERE p.user_id = ? FOR UPDATE`, [params.data.userId],
+      );
+      const target = rows[0];
+      const manageableRole = target?.role === "admin" || (currentRole === "owner" && target?.role === "super_admin");
+      if (!target || !manageableRole || (currentRole === "super_admin" && target.createdByUserId !== owner.id)) {
+        await connection.rollback(); res.status(404).json({ error: "admin_account_not_found" }); return;
+      }
+      if (body.data.active) {
+        freshAccessCode = target.role === "admin" ? `NEXUS-${randomBytes(18).toString("hex").toUpperCase()}` : null;
+        if (target.role === "admin" && !freshAccessCode) { await connection.rollback(); res.status(500).json({ error: "access_code_generation_failed" }); return; }
+        await connection.execute("UPDATE panel_credentials SET active = TRUE, access_code_hash = COALESCE(?, access_code_hash) WHERE user_id = ?", [freshAccessCode ? sha256(freshAccessCode) : null, params.data.userId]);
+        await connection.execute("UPDATE admin_users SET active = TRUE WHERE user_id = ?", [params.data.userId]);
+        await connection.execute("DELETE FROM app_sessions WHERE user_id = ?", [params.data.userId]);
+        await audit(connection, owner.id, target.role === "super_admin" ? "super_admin.access_enabled" : "admin.access_enabled", { userId: params.data.userId, username: String(target.username) });
+      } else {
+        await connection.execute("UPDATE panel_credentials SET active = FALSE WHERE user_id = ?", [params.data.userId]);
+        await connection.execute("UPDATE admin_users SET active = FALSE WHERE user_id = ?", [params.data.userId]);
+        await connection.execute("DELETE FROM app_sessions WHERE user_id = ?", [params.data.userId]);
+        await audit(connection, owner.id, target.role === "super_admin" ? "super_admin.access_disabled" : "admin.access_disabled", { userId: params.data.userId, username: String(target.username) });
+      }
+      await connection.commit();
+      res.json({ userId: params.data.userId, active: body.data.active, ...(freshAccessCode ? { accessCode: freshAccessCode } : {}) });
     } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
     finally { connection.release(); }
   }));

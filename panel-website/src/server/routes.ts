@@ -4,7 +4,7 @@ import { rateLimit } from "express-rate-limit";
 import { z } from "zod";
 import { addAuditEvent, getPool, type DeviceStatus, type PoolConnection, type RowDataPacket, type UserRecord } from "./db.js";
 import { registerAuthRoutes, requireAdmin, requireBearerUser, requireSameOrigin } from "./auth.js";
-import { registerManagementRoutes } from "./management.js";
+import { registerManagementRoutes, resolveCustomerCreatorId } from "./management.js";
 import { registerCustomerAuthRoutes } from "./customer-auth.js";
 import { parseCustomerServerConfiguration } from "./customer-config.js";
 import { activityWorkspaceScope } from "./activity-scope.js";
@@ -12,7 +12,7 @@ import { activityWorkspaceScope } from "./activity-scope.js";
 const router = Router();
 const uuidSchema = z.string().uuid();
 const deviceStatusSchema = z.enum(["pending", "approved", "rejected", "revoked"]);
-const deviceStatusLimiter = rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "device_status_rate_limited" } });
+const deviceStatusLimiter = rateLimit({ windowMs: 60_000, limit: 180, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "device_status_rate_limited" } });
 
 function wrap(handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -278,7 +278,10 @@ router.post("/devices/authorize", proofLimiter, requireBearerUser, wrap(async (r
     const [assignments] = await connection.execute<RowDataPacket[]>(
       `SELECT c.id AS customer_id, c.expires_at, s.id AS server_id, s.name AS server_name, s.protocol, s.configuration_ciphertext
        FROM vpn_customers c JOIN vpn_servers s ON s.id = c.server_id
-       WHERE c.device_id = ? AND c.active = TRUE AND c.expires_at > UTC_TIMESTAMP(3) AND s.active = TRUE LIMIT 1 FOR UPDATE`,
+       WHERE c.device_id = ? AND c.active = TRUE AND c.expires_at > UTC_TIMESTAMP(3) AND s.active = TRUE
+         AND (NOT EXISTS (SELECT 1 FROM admin_users au WHERE au.user_id = c.created_by_user_id AND au.role = 'admin')
+              OR EXISTS (SELECT 1 FROM admin_server_access asa WHERE asa.admin_user_id = c.created_by_user_id AND asa.server_id = s.id))
+       LIMIT 1 FOR UPDATE`,
       [challenge.device_id],
     );
     const assignment = assignments[0];
@@ -372,7 +375,7 @@ router.post("/nexus/devices/authorize", proofLimiter, wrap(async(req,res)=>{
  if(normalizedPublicKey(x.public_key_pem as string).fingerprint!==x.key_fingerprint||!verifySignature(x.public_key_pem as string,signedMessage({challengeId:x.id as string,nonce:x.nonce as string,userId:x.user_id as string,deviceId:x.device_id as string}),b.data.signatureBase64)){await c.rollback();res.status(401).json({error:"device_key_proof_invalid"});return;}
  const [bans]=await c.execute<RowDataPacket[]>("SELECT device_id FROM banned_devices WHERE device_id=? LIMIT 1",[String(x.device_id).toLowerCase()]); if(bans.length){await c.commit();res.status(403).json({authorized:false,error:"device_banned"});return;}
  await c.execute("UPDATE device_challenges SET used_at=UTC_TIMESTAMP(3) WHERE id=?",[x.id]); await c.execute("UPDATE device_registrations SET last_seen_at=UTC_TIMESTAMP(3) WHERE id=?",[x.row_id]);
- const [as]=await c.execute<RowDataPacket[]>(`SELECT c.id AS customer_id,c.expires_at,s.id AS server_id,s.name AS server_name,s.protocol,s.configuration_ciphertext FROM vpn_customers c JOIN vpn_servers s ON s.id=c.server_id WHERE c.device_id=? AND c.active=TRUE AND c.expires_at>UTC_TIMESTAMP(3) AND s.active=TRUE LIMIT 1 FOR UPDATE`,[x.device_id]); const a=as[0], allowed=x.status==="approved"&&!!a;
+ const [as]=await c.execute<RowDataPacket[]>(`SELECT c.id AS customer_id,c.expires_at,s.id AS server_id,s.name AS server_name,s.protocol,s.configuration_ciphertext FROM vpn_customers c JOIN vpn_servers s ON s.id=c.server_id WHERE c.device_id=? AND c.active=TRUE AND c.expires_at>UTC_TIMESTAMP(3) AND s.active=TRUE AND (NOT EXISTS (SELECT 1 FROM admin_users au WHERE au.user_id=c.created_by_user_id AND au.role='admin') OR EXISTS (SELECT 1 FROM admin_server_access asa WHERE asa.admin_user_id=c.created_by_user_id AND asa.server_id=s.id)) LIMIT 1 FOR UPDATE`,[x.device_id]); const a=as[0], allowed=x.status==="approved"&&!!a;
  await saveAuditWithConnection(c,x.user_id as string,x.row_id as string,"device.authorization_checked",allowed?"success":"denied",{status:x.status,customerAssignmentMatched:!!a,protocol:a?.protocol});
  if(!allowed){await c.commit();res.status(403).json({authorized:false,status:x.status,error:"assignment_or_approval_inactive"});return;}
  if(!["vless","v2ray/tcp","vless_proxy","ssh","tls_sni"].includes(a.protocol as string)||!a.configuration_ciphertext){await c.commit();res.status(422).json({authorized:false,protocol:a.protocol,error:"server_configuration_unavailable"});return;}
@@ -400,7 +403,9 @@ router.get("/devices/me", requireBearerUser, wrap(async (_req, res) => {
 
 router.get("/admin/overview", requireAdmin, wrap(async (_req, res) => {
   setNoStore(res);
-  const owner = res.locals.adminRole === "owner";
+  const role = String(res.locals.adminRole ?? "");
+  const owner = role === "owner";
+  const workspaceOwner = owner || role === "super_admin";
   const userId = currentUser(res).id;
   const customerOwnerFilter = " WHERE c.created_by_user_id = ?";
   const ownerParams = [userId];
@@ -411,6 +416,8 @@ router.get("/admin/overview", requireAdmin, wrap(async (_req, res) => {
   );
   const [[serverCountRow]] = owner
     ? await getPool().execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM vpn_servers WHERE active = TRUE")
+    : role === "super_admin"
+      ? await getPool().execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM vpn_servers WHERE active = TRUE AND created_by_user_id = ?", [userId])
     : await getPool().execute<RowDataPacket[]>(
       `SELECT COUNT(DISTINCT COALESCE(a.server_id, c.server_id)) AS total FROM vpn_customers c
        LEFT JOIN customer_server_access a ON a.customer_id = c.id
@@ -465,27 +472,31 @@ router.get("/admin/overview", requireAdmin, wrap(async (_req, res) => {
     customerUsageAvailable = false;
   }
 
-  let freePlugUsageAvailable: boolean | null = owner ? true : null;
+  let freePlugUsageAvailable: boolean | null = workspaceOwner ? true : null;
   let freePlugSummary: RowDataPacket | null = null;
   let freePlugSessions: RowDataPacket[] = [];
-  if (owner) {
+  if (workspaceOwner) {
     try {
-      const [summaryRows] = await getPool().query<RowDataPacket[]>(
-        `SELECT CAST(COALESCE(SUM(download_bytes), 0) AS CHAR) AS downloadBytes,
-                CAST(COALESCE(SUM(upload_bytes), 0) AS CHAR) AS uploadBytes,
-                CAST(COALESCE(SUM(CASE WHEN updated_at >= UTC_TIMESTAMP(3) - INTERVAL 120 SECOND THEN 1 ELSE 0 END), 0) AS CHAR) AS recentSessionCount
-         FROM free_plug_usage_sessions`,
+      const plugFilter = role === "super_admin" ? " WHERE p.created_by_user_id = ?" : "";
+      const plugParams = role === "super_admin" ? [userId] : [];
+      const [summaryRows] = await getPool().execute<RowDataPacket[]>(
+        `SELECT CAST(COALESCE(SUM(u.download_bytes), 0) AS CHAR) AS downloadBytes,
+                CAST(COALESCE(SUM(u.upload_bytes), 0) AS CHAR) AS uploadBytes,
+                CAST(COALESCE(SUM(CASE WHEN u.updated_at >= UTC_TIMESTAMP(3) - INTERVAL 120 SECOND THEN 1 ELSE 0 END), 0) AS CHAR) AS recentSessionCount
+         FROM free_plug_usage_sessions u JOIN free_plugs p ON p.id = u.free_plug_id${plugFilter}`,
+        plugParams,
       );
       freePlugSummary = summaryRows[0] ?? null;
-      const [sessions] = await getPool().query<RowDataPacket[]>(
+      const [sessions] = await getPool().execute<RowDataPacket[]>(
         `SELECT u.usage_session_id AS sessionId, p.name AS label, COALESCE(s.name, 'Unknown server') AS serverName,
                 CAST(u.download_bytes AS CHAR) AS downloadBytes, CAST(u.upload_bytes AS CHAR) AS uploadBytes,
                 u.updated_at AS updatedAt
          FROM free_plug_usage_sessions u
          JOIN free_plugs p ON p.id = u.free_plug_id
          LEFT JOIN vpn_servers s ON s.id = p.server_id
-         WHERE u.updated_at >= UTC_TIMESTAMP(3) - INTERVAL 120 SECOND
+         WHERE u.updated_at >= UTC_TIMESTAMP(3) - INTERVAL 120 SECOND${role === "super_admin" ? " AND p.created_by_user_id = ?" : ""}
          ORDER BY u.updated_at DESC LIMIT 200`,
+        plugParams,
       );
       freePlugSessions = sessions;
     } catch (error) {
@@ -512,20 +523,28 @@ router.get("/admin/overview", requireAdmin, wrap(async (_req, res) => {
     activeServerCount: Number(serverCountRow.total),
     reportingWindowSeconds: 120,
     refreshedAt: new Date().toISOString(),
-    activeSessionCount: (customerUsageAvailable ? Number(customerSummary?.recentSessionCount ?? 0) : 0) + (owner && freePlugUsageAvailable ? Number(freePlugSummary?.recentSessionCount ?? 0) : 0),
+    activeSessionCount: (customerUsageAvailable ? Number(customerSummary?.recentSessionCount ?? 0) : 0) + (workspaceOwner && freePlugUsageAvailable ? Number(freePlugSummary?.recentSessionCount ?? 0) : 0),
     bandwidth: {
-      downloadBytes: addBytes(customerDownload, owner && freePlugUsageAvailable ? plugDownload : "0"),
-      uploadBytes: addBytes(customerUpload, owner && freePlugUsageAvailable ? plugUpload : "0"),
-      combinedBytes: addBytes(addBytes(customerDownload, customerUpload), owner && freePlugUsageAvailable ? addBytes(plugDownload, plugUpload) : "0"),
+      downloadBytes: addBytes(customerDownload, workspaceOwner && freePlugUsageAvailable ? plugDownload : "0"),
+      uploadBytes: addBytes(customerUpload, workspaceOwner && freePlugUsageAvailable ? plugUpload : "0"),
+      combinedBytes: addBytes(addBytes(customerDownload, customerUpload), workspaceOwner && freePlugUsageAvailable ? addBytes(plugDownload, plugUpload) : "0"),
     },
     usageTablesAvailable: { customer: customerUsageAvailable, freePlug: freePlugUsageAvailable },
     recentSessions,
   });
 }));
 
-router.get("/admin/activity", requireAdmin, wrap(async (_req, res) => {
+router.get("/admin/activity", requireAdmin, wrap(async (req, res) => {
   setNoStore(res);
-  const scope = activityWorkspaceScope(res.locals.adminRole as string | undefined, currentUser(res).id);
+  const role = String(res.locals.adminRole ?? "");
+  const query = z.object({ ownerUserId: uuidSchema.optional() }).safeParse(req.query);
+  if (!query.success) { res.status(400).json({ error: "invalid_workspace_scope" }); return; }
+  const resolved = await resolveCustomerCreatorId(role, currentUser(res).id, query.data.ownerUserId);
+  if ("error" in resolved) {
+    res.status(resolved.error === "owner_access_required" ? 403 : 404).json({ error: resolved.error });
+    return;
+  }
+  const scope = activityWorkspaceScope(role, currentUser(res).id, resolved.creatorId);
   const pool = getPool();
   const [devices] = await pool.execute<RowDataPacket[]>(
     `SELECT c.device_id AS deviceId, d.label AS label,
@@ -551,11 +570,11 @@ router.get("/admin/activity", requireAdmin, wrap(async (_req, res) => {
        FROM customer_usage_sessions u
        JOIN vpn_customers c ON c.id = u.customer_id AND c.created_by_user_id = ?
        LEFT JOIN device_registrations d ON d.device_id = c.device_id
-       JOIN vpn_servers s ON s.id = c.server_id AND s.active = TRUE
+       JOIN vpn_servers s ON s.id = COALESCE(u.server_id, c.server_id) AND s.active = TRUE
        WHERE c.device_id IS NOT NULL AND c.device_id <> ''
          AND c.active = TRUE AND c.expires_at > UTC_TIMESTAMP(3)
          AND (d.status = 'approved' OR d.device_id IS NULL)
-         AND u.updated_at >= UTC_TIMESTAMP(3) - INTERVAL 120 SECOND
+         AND u.updated_at >= UTC_TIMESTAMP(3) - INTERVAL 30 SECOND
        ORDER BY u.updated_at DESC`,
       [scope.creatorId],
     );
@@ -570,15 +589,23 @@ router.get("/admin/activity", requireAdmin, wrap(async (_req, res) => {
   let freePlugSessions: RowDataPacket[] = [];
   if (scope.includeFreePlugSessions) {
     try {
-      const [rows] = await pool.query<RowDataPacket[]>(
+      const [rows] = await pool.execute<RowDataPacket[]>(
         `SELECT u.usage_session_id AS sessionId, p.id AS freePlugId, p.name AS plugName,
-                s.name AS serverName, CAST(u.download_bytes AS CHAR) AS downloadBytes,
+                COALESCE((SELECT s2.name FROM free_plug_servers fps2
+                          JOIN vpn_servers s2 ON s2.id = fps2.server_id AND s2.active = TRUE
+                          WHERE fps2.free_plug_id = p.id ORDER BY fps2.display_order LIMIT 1), s.name) AS serverName,
+                CAST(u.download_bytes AS CHAR) AS downloadBytes,
                 CAST(u.upload_bytes AS CHAR) AS uploadBytes, u.updated_at AS updatedAt
          FROM free_plug_usage_sessions u
          JOIN free_plugs p ON p.id = u.free_plug_id AND p.active = TRUE
-         JOIN vpn_servers s ON s.id = p.server_id AND s.active = TRUE
-         WHERE u.updated_at >= UTC_TIMESTAMP(3) - INTERVAL 120 SECOND
+         JOIN vpn_servers s ON s.id = p.server_id
+         WHERE (s.active = TRUE OR EXISTS (
+                  SELECT 1 FROM free_plug_servers fps3 JOIN vpn_servers s3 ON s3.id = fps3.server_id
+                  WHERE fps3.free_plug_id = p.id AND s3.active = TRUE
+                ))
+           AND u.updated_at >= UTC_TIMESTAMP(3) - INTERVAL 30 SECOND${role === "super_admin" ? " AND p.created_by_user_id = ?" : ""}
          ORDER BY u.updated_at DESC`,
+        role === "super_admin" ? [scope.creatorId] : [],
       );
       freePlugSessions = rows;
     } catch (error) {
@@ -594,7 +621,7 @@ router.get("/admin/activity", requireAdmin, wrap(async (_req, res) => {
     customerUsageAvailable,
     freePlugSessions,
     freePlugUsageAvailable,
-    reportingWindowSeconds: 120,
+    reportingWindowSeconds: 30,
     refreshIntervalSeconds: 3,
     refreshedAt: new Date().toISOString(),
   });

@@ -1,80 +1,72 @@
-# Nexus Lite panel website and API
+# Nexus Lite
 
-This directory is the deployable React/Vite panel plus its Express API, TypeScript sources, and additive MySQL migrations. The API handles the Owner/Admin website and the VPN client's shared panel operations. Use this directory as the project root on Vercel. Render and Railway use the repository-root Dockerfile, which builds this subproject; Render's Blueprint is also at the repository root.
+Native Kotlin client starter and Node.js control-plane API for Nexus Lite (`com.nexus.lite`). The backend owns device approval state. A client-supplied device ID is only an app-instance identifier; proof of possession of a registered Android Keystore public key is required for enrollment and authorization checks.
 
-## Keep the VPN app connected
+## Current scope
 
-The existing VPN app and live panel continue to use the shared API at `https://vpncontrol-rvkz5jef.manus.space`. This repository is a source mirror. A deployment to Vercel, Render, or Railway creates a separate service; pushing this code does not change the live Manus service, the app's configured API URL, or its data. Keep the existing Manus API running to preserve current app connectivity. Do not point the app at a new host or switch production traffic without a separate, tested app/API cutover and release.
+Implemented: Manus OAuth sign-in for the Owner/Admin panel; a configured bootstrap Owner; Owner-created Admin invitations; named VLESS/V2Ray and SSH server catalogue entries; customer records with expiry, data cap, Device ID and selected server; MySQL-backed users/sessions/devices/challenges/audit events; signed device enrollment; role-checked device actions; and customer/server-aware authorization checks.
 
-For an alternate service to share production panel data, it must use the same compatible MySQL database and matching Manus OAuth configuration. A different database creates a separate set of users, devices, customers, and usage records. The app still will not call that alternate service unless its API base is deliberately changed and the corresponding app update is released.
+The native Nexus Lite client is in `android/app/`. It uses the supplied `android/app/libs/vpnengine.aar`, already declared as the app's libv2ray/Xray core dependency, with Android VPN consent, foreground `VpnService`, TUN fd handoff, and protected Xray sockets. VLESS and VLESS-over-TCP/TLS through the app's HTTP CONNECT bridge run through Xray; SSH uses the SSH transport plus the Xray TUN. The supplied AAR matches the existing dependency and is not a separate engine replacement. End-to-end connections still require live-device testing. Read [android/README.md](android/README.md) for build prerequisites and limitations.
 
-## Required configuration
+The separate `android/panel/` module is a native Jetpack Compose app (not a WebView). It signs in through the Nexus panel API, restores the server session with `/api/auth/me`, stores the cookie in Android encrypted preferences, and makes role-scoped requests directly to the configured website origin. Build it from the repository root with `ANDROID_HOME=/home/ubuntu/Android/Sdk ./android/gradlew -p android :panel:assembleDebug`; the debug APK is written under `android/panel/build/outputs/apk/debug/`.
 
-Set these server-side environment variables in the hosting provider; do not add real values to Git:
+Not implemented yet: Android app OAuth/device registration, gateway-issued VPN leases, independent gateway-side traffic metering or remote session termination, subscriptions, premium billing, and outbound invitation email. Customer usage is metered by the app's Xray session counters and submitted as idempotent server-side snapshots; it is not independently verified by the remote VPN gateway. The VLESS path remains unverified against a live gateway on a physical device; do not treat the client as production-ready.
 
-- `DATABASE_URL`: persistent MySQL connection URL. The server parses `mysql://USER:PASSWORD@HOST:3306/DATABASE`; append `?ssl=true` when the database requires TLS. The database must be reachable from the service and should be backed up.
-- `MANUS_PROJECT_ID`, `MANUS_OAUTH_PORTAL_URL`, and `MANUS_OAUTH_API_URL`: exact values from the configured Manus OAuth integration.
-- `VPN_ADMIN_EMAILS`: protected value; the first entry must be the bootstrap Owner's exact OAuth email in lowercase. Do not use a public or throwaway address. Other access is managed by Owner invitations.
-- `NEXUS_OWNER_BOOTSTRAP_PASSWORD`: a long, unique secret used by the Owner bootstrap flow.
-- `NEXUS_SERVER_CONFIG_KEY`: a stable secret used to encrypt saved server configurations. Back it up; changing it makes previously encrypted configs unreadable.
-- `NODE_ENV=production` for a production service.
+## Runtime configuration
 
-The server must be reachable over HTTPS. After assigning a public hostname, configure the OAuth application to allow that hostname and its callback URL, `https://<your-host>/api/auth/callback`. Repeat for any separate preview/staging host as appropriate. The callback origin is derived from the incoming request; HTTPS proxy headers are trusted.
+The managed project must provide `DATABASE_URL`, `MANUS_PROJECT_ID`, `MANUS_OAUTH_PORTAL_URL`, and `MANUS_OAUTH_API_URL`. The platform supplies the Manus OAuth values. The managed database is enabled and the server runs numbered additive SQL migrations in `migrations/` at startup.
 
-For local development, copy `.env.example` to `.env`, replace the placeholders with valid values, then run `pnpm install` and `pnpm dev`. Never commit `.env`.
+Set `VPN_ADMIN_EMAILS` as a protected project environment secret and put the bootstrap Owner's exact Manus OAuth email first (lowercase). Only that first email becomes Owner; any other entries do not grant access. The Owner can invite Admins from the panel. An invited identity receives Admin access when it signs in with the invited email, and only the Owner can revoke it. Until the bootstrap email is configured and its owner signs in, no account can administer the panel; there is intentionally no “first visitor becomes Owner” fallback. Previously allowlisted accounts without a current Owner invitation are not authorized as Admins.
 
-## Deploy the website on Netlify
-
-Import `Samkelo119/nexuslite-updates` and leave the Netlify base/build/publish settings to the repository-root `netlify.toml`. It builds this directory with `pnpm build` and publishes the generated website from `dist/client`; do not set the repository root as the publish directory. The `/api/*` Netlify Edge Function, stored in this base directory's default `netlify/edge-functions` folder, proxies panel requests to the existing shared Nexus API at `https://vpncontrol-rvkz5jef.manus.space`. It validates browser origins against the Netlify site before forwarding state-changing requests, then uses the API's own origin for its same-origin middleware; browser session cookies pass through, and API responses are non-cacheable. The final rewrite serves `index.html` for website routes. This keeps the Netlify-hosted website connected to the API used by the VPN app. Netlify serves the static website here; it does not host this repository's Express API or database. Do not change the app's API host or move production traffic as part of a Netlify deploy.
-
-## Deploy with Vercel
-
-1. Import `Samkelo119/nexuslite-updates` and set **Root Directory** to `panel-website`.
-2. Keep the committed `vercel.json` build and function settings. The Express app is exported for Vercel; the `VERCEL` runtime does not start a listener or run startup migrations. `dist/client/**` is included with the function for the Express static-file handler.
-3. Add the required environment variables above for the **Production** environment. Set up a distinct staging database and appropriate OAuth callback for Preview deployments; do not use a production database for preview builds.
-4. The configured build command runs `pnpm db:migrate` only for a Production build, then runs `pnpm build`. Ensure Production build-time variables can reach the MySQL database. Preview builds skip migrations.
-5. Configure the OAuth redirect/callback URL for the Vercel hostname and verify `/healthz`, `/api/auth/*`, and the panel UI before routing any real clients to it.
-
-Vercel Express and function configuration references: [Express on Vercel](https://vercel.com/docs/frameworks/backend/express) and [Project Configuration](https://vercel.com/docs/project-configuration/vercel-json).
-
-## Deploy with Render
-
-1. Create a Blueprint from this repository using the root `render.yaml`.
-2. The Blueprint pins the service root and Docker build context to the repository root and uses its root `Dockerfile`, which builds `panel-website/`. For an existing service configured manually, set **Root Directory** to the repository root (blank), **Dockerfile Path** to `Dockerfile`, and **Docker Context** to `.`; a nested root is why Render can report that the root Dockerfile is missing. The image binds to port `10000` and the health check is `/healthz`.
-3. The Blueprint does not use Render's paid-only `preDeployCommand`. It runs additive MySQL migrations at service startup, so leave `RUN_MIGRATIONS_ON_START=true`. Set all prompted variables as protected Render environment values.
-4. Render does not provision this application's MySQL database in the Blueprint. Supply a persistent, reachable MySQL service and its `DATABASE_URL`. If reusing the live database, use the same `NEXUS_SERVER_CONFIG_KEY` as the current service and take a backup before deploying.
-5. The Blueprint sets `autoDeployTrigger: off`; deployments remain manual. Add the Render hostname and `/api/auth/callback` to the OAuth configuration, and verify the service before considering any separately approved API cutover.
-
-Render references: [Blueprint Specification](https://render.com/docs/blueprint-spec) and [Pre-deploy Command](https://render.com/docs/deploys#pre-deploy-command).
-
-## Deploy with Railway
-
-1. Create or select a Railway project and link the repository. From `panel-website/`, run `pnpm install --frozen-lockfile`, then `railway config plan` and review the plan. The Railway IaC definition builds from the repository root using the root `Dockerfile`, runs migrations as a pre-deploy command, and checks `/healthz`.
-2. Set all required variables above as protected Railway variables before deployment. Provide a persistent MySQL database; the config intentionally does not create a second database or copy production records.
-3. The service sets `RUN_MIGRATIONS_ON_START=false` because Railway runs the migration in its pre-deploy step. Update the OAuth callback allowlist for the Railway hostname.
-4. `railway config apply` changes Railway infrastructure and may create/start the configured service. It has not been run as part of this source-preparation task; inspect the plan and apply only when you intend to provision there.
-
-The config uses Railway's current TypeScript Infrastructure as Code (`.railway/railway.ts`), not the deprecated `railway.json`/`railway.toml` format. References: [Railway Infrastructure as Code](https://docs.railway.com/infrastructure-as-code) and [IaC Reference](https://docs.railway.com/infrastructure-as-code/reference).
-
-## Migrations, builds, and operations
-
-The Docker image uses Node 22, Corepack/pnpm, a frozen lockfile, `pnpm build`, and `pnpm start`. Render runs numbered additive SQL migrations at service startup; Railway uses its pre-deploy step; Vercel runs them in its Production build command only. Do not run multiple production migration commands concurrently; review migrations and maintain a database backup before a production cutover. The `/healthz` endpoint is a lightweight liveness check and does not verify MySQL availability.
-
-Useful checks from this directory:
+Install and run:
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm build
-pnpm test
+pnpm install
+pnpm dev
 ```
 
-## Shared API and data contracts
+Build and serve:
 
-The website and native client rely on the same backend API and signed-device model. The website uses Manus OAuth sessions. Device enrollment and authorization require the authenticated user and proof of possession of a device's P-256 signing key; a Device ID by itself is not authorization. Customer expiry, enabled server assignment, device state, and applicable data caps are enforced by the API. Usage metering submitted by the client is not independently measured by a VPN gateway.
+```sh
+pnpm build
+pnpm start
+```
 
-This deployment setup prepares a standalone service; it does not claim that a new host is already serving the VPN app. Preserve the current Manus API until a separate client/server cutover is explicitly requested, tested, and released.
+The process listens on `PORT` or 3000. The application expects the platform's HTTPS reverse proxy in Preview/production. OAuth callback is `/api/auth/callback`; callback origin is derived from the public request origin, and OAuth state is bound to a short-lived HttpOnly cookie. Browser sessions use a random opaque token stored only as a SHA-256 hash in MySQL. No OAuth access token is persisted.
 
+## Android device enrollment contract
 
-## Owner MANAGER limits
+The Android app should generate an installation UUID and an EC P-256 signing key pair in Android Keystore. Export only the SubjectPublicKeyInfo public key as PEM. Keep the private key on-device. The app should send a current Manus OAuth access token as `Authorization: Bearer <token>`; the backend verifies it by calling Manus `GetUserInfo`.
 
-The Owner-only **MANAGER** tab configures optional daily, weekly, and monthly caps for customer accounts and TWEAKS. Customer usage aggregates across all assigned servers while each server’s own cap remains independently enforced; TWEAKS usage aggregates all sessions for a shared plug while its plug-specific caps also remain active. Blank or zero means unlimited. Windows reset in UTC (daily at midnight, weekly Monday at midnight, monthly on the first). Migration `017_manager_period_limits.sql` is additive and does not backfill historical period usage, so new policy totals start from ledger deltas recorded after the period-limit migrations are applied. Usage reads and final reports remain available when access is blocked.
+1. `POST /api/devices/challenge` with JSON `{ "deviceId": "<installation UUID>", "publicKeyPem": "-----BEGIN PUBLIC KEY-----..." }` for an unregistered device. The response contains `challengeId`, `messageToSign`, `purpose`, and an expiry.
+2. Sign the returned UTF-8 `messageToSign` using `SHA256withECDSA` and the device private key. Encode the DER signature with standard Base64.
+3. `POST /api/devices/enroll` with `{ "challengeId": "...", "signatureBase64": "...", "label": "My phone" }`. If the Device ID is assigned to an active customer with an unexpired assignment on an enabled server, the signed device is accepted/approved; otherwise it is stored as `pending`.
+4. For an existing device, request a challenge with the device ID and no public key. Sign the returned message and call `POST /api/devices/authorize` with its challenge ID and signature. A response of `authorized: true` means both the signed device and customer/server assignment are eligible; it is not a VPN session or gateway credential.
+5. `GET /api/devices/me` returns the authenticated user's own devices plus the assigned customer/server name and configured data cap, where present.
+
+The canonical signed message is returned verbatim by the server and has this exact structure:
+
+```text
+vpn-device-v1\n<challengeId>\n<nonce>\n<internalUserId>\n<deviceId>
+```
+
+Challenges expire after five minutes and are consumed once. The server accepts only EC P-256 public keys. A device ID is unique across the service; a different owner or key cannot claim an existing ID. A revoked device ID cannot re-enroll; the client must create a new app-installation identity or the admin system must add an explicit reinstatement flow.
+
+## Admin API
+
+All admin endpoints require a valid website session cookie and an active server-side admin role. The web panel and native Android Panel share the same API authentication contract; Android bearer tokens are not accepted on admin routes.
+
+- `GET /api/admin/overview` — status counts and user/device totals.
+- `GET /api/admin/devices?status=pending&q=...` — device list, limited to 200 rows.
+- `GET /api/admin/audit` — latest 50 audit events.
+- `POST /api/admin/devices/:internalDeviceRecordId/action` — JSON `{ "action": "approve" | "reject" | "revoke" }`.
+- `GET /api/admin/servers` — all server entries for Owner, active Owner entries only for Admin.
+- `POST /api/admin/servers` and `POST /api/admin/servers/:id/status` — Owner-only create/enable/disable.
+- `GET /api/admin/customers` and `POST /api/admin/customers` — Owner/Admin customer management; a new assignment must select an active Owner-created server and a UUID Device ID.
+- `GET /api/admin/team`, `POST /api/admin/team/invites`, and `POST /api/admin/team/invites/:id/revoke` — Owner-only Admin invitations and revocation.
+
+Allowed manual device transitions are `pending -> approved`, `pending -> rejected`, and `approved -> revoked`; manual approval requires an active customer/server assignment. Matching customer assignment also auto-approves a newly enrolled signed device. Expired customers, inactive customer records, disabled servers, and customer assignments at their cumulative data cap fail configuration authorization. The app preserves customer-session totals on the server across reinstalls and disconnects its own tunnel at the cap after a fresh usage check; this is client-reported metering, not independent gateway enforcement. Usage read/report routes remain available at the cap for accounting. Every administrative mutation and authorization check is written to the audit log.
+
+## Security notes
+
+Use HTTPS only outside loopback development. Do not put device private keys, bearer tokens, gateway passwords, or admin secrets in the APK, browser bundle, database audit details, or request logs. Device routes are rate-limited where challenge creation can be abused. Admin routes use server-side role checks. Device IDs in URLs are never authorization: every operation checks the authenticated owner or administrator role.

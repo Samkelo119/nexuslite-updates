@@ -5,8 +5,8 @@ services:
     rootDir: "."
     dockerContext: "."
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /healthz
-    autoDeployTrigger: off
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
     envVars:
       - key: NODE_ENV
         value: production

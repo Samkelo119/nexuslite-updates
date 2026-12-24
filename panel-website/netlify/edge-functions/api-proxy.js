@@ -1,13 +1,12 @@
-const API_ORIGIN = "https://vpncontrol-rvkz5jef.manus.space";
+const API_ORIGIN = "https://nexuslite-panel3.onrender.com";
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export default async (request) => {
   const publicUrl = new URL(request.url);
   const browserOrigin = request.headers.get("origin");
 
-  // Netlify's proxy to the existing Manus API does not preserve the public host.
-  // Enforce the browser's real same-origin boundary here before translating the
-  // Origin for the upstream API's own same-origin middleware.
+  // Enforce the browser's real same-origin boundary before translating the
+  // Origin for the upstream API's same-origin middleware.
   if (
     (browserOrigin !== null && browserOrigin !== publicUrl.origin) ||
     (!SAFE_METHODS.has(request.method) && browserOrigin !== publicUrl.origin)

@@ -1,0 +1,3 @@
+export default {
+  logoUrl: "./android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+};

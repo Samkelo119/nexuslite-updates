@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { customerMaySelectServer, normalizeCustomerServerIds } from "./customer-servers.js";
-import { broadcastAudienceAllowedForRole, broadcastCounts, broadcastRequestSchema, broadcastWritesCustomers, broadcastWritesFreePlugs } from "./broadcast.js";
+import { broadcastAudienceAllowedForRole, broadcastCounts, broadcastRequestSchema, broadcastUsesAllCustomerWorkspaces, broadcastWritesCustomers, broadcastWritesFreePlugs } from "./broadcast.js";
+import { ownerMayDeleteSuperAdminDirectly } from "./team-account-policy.js";
 import { freePlugNoteSchema } from "./free-plug-note.js";
 import { freePlugActiveSchema } from "./free-plug-validation.js";
 
@@ -29,6 +30,7 @@ test("broadcast audience defaults to customers and accepts only supported audien
   assert.deepEqual(broadcastRequestSchema.parse({ message: "  hello  " }), { message: "hello", audience: "customers" });
   assert.equal(broadcastRequestSchema.parse({ message: "hello", audience: "free_plugs" }).audience, "free_plugs");
   assert.equal(broadcastRequestSchema.parse({ message: "hello", audience: "all" }).audience, "all");
+  assert.equal(broadcastRequestSchema.parse({ message: "hello", audience: "all_users" }).audience, "all_users");
   assert.equal(broadcastRequestSchema.safeParse({ message: "hello", audience: "devices" }).success, false);
 });
 
@@ -39,11 +41,24 @@ test("broadcast audience selects the intended stores and reports Free Plug reach
   assert.equal(broadcastWritesFreePlugs("free_plugs"), true);
   assert.equal(broadcastWritesCustomers("all"), true);
   assert.equal(broadcastWritesFreePlugs("all"), true);
+  assert.equal(broadcastWritesCustomers("all_users"), true);
+  assert.equal(broadcastWritesFreePlugs("all_users"), true);
+  assert.equal(broadcastUsesAllCustomerWorkspaces("all_users"), true);
+  assert.equal(broadcastUsesAllCustomerWorkspaces("all"), false);
   assert.equal(broadcastAudienceAllowedForRole("admin", "customers"), true);
   assert.equal(broadcastAudienceAllowedForRole("admin", "free_plugs"), false);
   assert.equal(broadcastAudienceAllowedForRole("admin", "all"), false);
   assert.equal(broadcastAudienceAllowedForRole("owner", "all"), true);
+  assert.equal(broadcastAudienceAllowedForRole("owner", "all_users"), true);
+  assert.equal(broadcastAudienceAllowedForRole("admin", "all_users"), false);
   assert.deepEqual(broadcastCounts(8, 3), { customerRecipientCount: 8, activePublicPlugCount: 3, freePlugReachProxy: 3 });
+});
+
+test("only the Owner may directly delete a Super Admin sign-in account", () => {
+  assert.equal(ownerMayDeleteSuperAdminDirectly("owner", "super_admin"), true);
+  assert.equal(ownerMayDeleteSuperAdminDirectly("admin", "super_admin"), false);
+  assert.equal(ownerMayDeleteSuperAdminDirectly("super_admin", "super_admin"), false);
+  assert.equal(ownerMayDeleteSuperAdminDirectly("owner", "admin"), false);
 });
 
 test("Free Plug notes trim whitespace, default for legacy requests, and cap at 1000 characters", () => {

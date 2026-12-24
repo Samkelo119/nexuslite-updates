@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";
 import { z } from "zod";
 import { getPool, type RowDataPacket } from "./db.js";
 import { decryptServerConfig } from "./management.js";
 import { customerMaySelectServer } from "./customer-servers.js";
-import { customerUsageQuota, customerUsageRowId } from "./customer-usage.js";
+import { aggregateCustomerUsageWindow, customerUsageQuota, customerUsageRowId } from "./customer-usage.js";
 import { normalizeCustomerDeviceId } from "./customer-device.js";
 import { parseCustomerServerConfiguration } from "./customer-config.js";
 import { freePlugQuota, freePlugUsageSchema } from "./free-plug-usage.js";
@@ -14,8 +14,21 @@ import { USAGE_PERIODS, allCapsReached, capReached, emptyPeriodUsage, periodStar
 
 const router = Router();
 const deviceApiLimiter = rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "device_api_rate_limited" } });
-const publicFreePlugLimiter = rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "free_plug_api_rate_limited" } });
-const freePlugUsageLimiter = rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "free_plug_usage_rate_limited" } });
+// TWEAKS users often share a carrier/NAT IP, so low IP-only limits can suppress every
+// user's counters. Keep an abuse ceiling, but rate-limit normal reports per VPN session.
+const publicFreePlugLimiter = rateLimit({ windowMs: 60_000, limit: 3_000, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "free_plug_api_rate_limited" } });
+const freePlugUsageIpLimiter = rateLimit({ windowMs: 60_000, limit: 3_000, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "free_plug_usage_rate_limited" } });
+const freePlugUsageSessionLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 60,
+  keyGenerator: (req) => {
+    const sessionId = (req.body as { usageSessionId?: unknown } | undefined)?.usageSessionId;
+    return typeof sessionId === "string" && sessionId.length <= 64 ? sessionId : "invalid-session";
+  },
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: { error: "free_plug_usage_rate_limited" },
+});
 const noStore = (res: Response) => res.setHeader("Cache-Control", "no-store");
 
 function periodCapsFromRow(row: RowDataPacket, prefix = ""): PeriodCaps {
@@ -37,6 +50,8 @@ async function listAssignedServers(customerId: string, selectedServerId: string)
      FROM customer_server_access access
      JOIN vpn_servers s ON s.id = access.server_id
      WHERE access.customer_id = ?
+       AND (NOT EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_users au ON au.user_id = c.created_by_user_id AND au.role = 'admin' WHERE c.id = access.customer_id)
+            OR EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_server_access asa ON asa.admin_user_id = c.created_by_user_id AND asa.server_id = access.server_id WHERE c.id = access.customer_id))
      ORDER BY (s.id = ?) DESC, s.active DESC, s.name ASC`,
     [customerId, selectedServerId],
   );
@@ -50,7 +65,7 @@ router.get("/free-plugs", publicFreePlugLimiter, async (_req, res) => {
   noStore(res);
   try {
     const [rows] = await getPool().query<RowDataPacket[]>(
-      `SELECT p.id, p.name, p.note, p.days, CAST(p.data_limit_gb AS CHAR) AS dataLimitGb, p.speed_tier AS plugSpeedTier,
+      `SELECT p.id, p.name, p.note, p.days, p.duration_seconds AS durationSeconds, DATE_ADD(p.created_at, INTERVAL p.duration_seconds SECOND) AS expiresAt, CAST(p.data_limit_gb AS CHAR) AS dataLimitGb, p.speed_tier AS plugSpeedTier,
               CAST(p.daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(p.weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(p.monthly_limit_bytes AS CHAR) AS monthlyLimitBytes,
               CAST(manager.tweaks_daily_limit_bytes AS CHAR) AS managerDailyLimitBytes, CAST(manager.tweaks_weekly_limit_bytes AS CHAR) AS managerWeeklyLimitBytes, CAST(manager.tweaks_monthly_limit_bytes AS CHAR) AS managerMonthlyLimitBytes,
               p.server_id AS primaryServerId, fps.display_order AS displayOrder,
@@ -79,7 +94,7 @@ router.get("/free-plugs", publicFreePlugLimiter, async (_req, res) => {
       if (USAGE_PERIODS.includes(period)) usage[period] = String(row.usedBytes ?? "0");
       usageByPlug.set(String(row.plugId), usage);
     }
-    const plugs = new Map<string, { id: string; name: string; note: string; days: number; dataLimitGb: string; usedBytes: string; dataLimitBytes: string; remainingBytes: string; plugExpired: boolean; periodCapReached: boolean; periodUsage: PeriodUsage; plugPeriods: ReturnType<typeof periodStatus>; managerPeriods: ReturnType<typeof periodStatus>; servers: Array<Record<string, unknown>> }>();
+    const plugs = new Map<string, { id: string; name: string; note: string; days: number; expiresAt: string; dataLimitGb: string; usedBytes: string; dataLimitBytes: string; remainingBytes: string; plugExpired: boolean; periodCapReached: boolean; periodUsage: PeriodUsage; plugPeriods: ReturnType<typeof periodStatus>; managerPeriods: ReturnType<typeof periodStatus>; servers: Array<Record<string, unknown>> }>();
     for (const row of rows) {
       const dataLimitGb = String(row.dataLimitGb);
       const quota = freePlugQuota(dataLimitGb, String(row.usedBytes ?? "0"));
@@ -87,7 +102,8 @@ router.get("/free-plugs", publicFreePlugLimiter, async (_req, res) => {
       const plugCaps = periodCapsFromRow(row);
       const managerCaps = periodCapsFromRow(row, "manager");
       const periodCapReached = allCapsReached(periodUsage, plugCaps) || allCapsReached(periodUsage, managerCaps);
-      const plugExpired = quota.plugExpired || periodCapReached;
+      const expiresAt = new Date(row.expiresAt as string | Date).toISOString();
+      const plugExpired = quota.plugExpired || periodCapReached || Date.now() >= Date.parse(expiresAt);
       let configuration: unknown = null;
       if (!plugExpired) {
         try {
@@ -103,7 +119,7 @@ router.get("/free-plugs", publicFreePlugLimiter, async (_req, res) => {
         configuration: plugExpired ? null : configuration,
       };
       const plug = plugs.get(String(row.id)) ?? {
-        id: String(row.id), name: String(row.name), note: String(row.note ?? ""), days: Number(row.days),
+        id: String(row.id), name: String(row.name), note: String(row.note ?? ""), days: Number(row.days), expiresAt,
         dataLimitGb, ...quota, plugExpired, periodCapReached, periodUsage,
         plugPeriods: periodStatus(periodUsage, plugCaps), managerPeriods: periodStatus(periodUsage, managerCaps), servers: [],
       };
@@ -120,7 +136,99 @@ router.get("/free-plugs", publicFreePlugLimiter, async (_req, res) => {
   }
 });
 
-router.post("/free-plugs/usage", freePlugUsageLimiter, async (req, res) => {
+router.get("/free-plugs/sync", publicFreePlugLimiter, async (_req, res) => {
+  noStore(res);
+  try {
+    const [rows] = await getPool().query<RowDataPacket[]>(
+      `SELECT p.id, p.active AS plugActive, p.name, p.days, p.duration_seconds AS durationSeconds, p.created_at AS createdAt, p.updated_at AS plugUpdatedAt,
+              CAST(p.data_limit_gb AS CHAR) AS dataLimitGb,
+              CAST(p.daily_limit_bytes AS CHAR) AS dailyLimitBytes, CAST(p.weekly_limit_bytes AS CHAR) AS weeklyLimitBytes, CAST(p.monthly_limit_bytes AS CHAR) AS monthlyLimitBytes,
+              CAST(manager.tweaks_daily_limit_bytes AS CHAR) AS managerDailyLimitBytes, CAST(manager.tweaks_weekly_limit_bytes AS CHAR) AS managerWeeklyLimitBytes, CAST(manager.tweaks_monthly_limit_bytes AS CHAR) AS managerMonthlyLimitBytes,
+              manager.updated_at AS managerUpdatedAt, s.id AS serverId, s.active AS serverActive, s.updated_at AS serverUpdatedAt,
+              CAST(COALESCE((SELECT SUM(u.download_bytes) + SUM(u.upload_bytes) FROM free_plug_usage_sessions u WHERE u.free_plug_id=p.id),0) AS CHAR) AS usedBytes
+       FROM free_plugs p CROSS JOIN manager_period_limits manager
+       LEFT JOIN free_plug_servers fps ON fps.free_plug_id=p.id
+       LEFT JOIN vpn_servers s ON s.id=fps.server_id
+       WHERE manager.setting_id=1
+       ORDER BY p.id, fps.display_order, s.id`,
+    );
+    const ids = [...new Set(rows.map((row) => String(row.id)))];
+    const periodRows = ids.length ? (await getPool().execute<RowDataPacket[]>(
+      `SELECT scope_id AS plugId, period_type AS periodType,
+              CAST(SUM(download_bytes) AS CHAR) AS downloadBytes,
+              CAST(SUM(upload_bytes) AS CHAR) AS uploadBytes,
+              CAST(SUM(download_bytes+upload_bytes) AS CHAR) AS usedBytes
+       FROM period_usage_totals WHERE scope_type='free_plug' AND scope_id IN (${ids.map(() => "?").join(",")})
+         AND period_start=CASE period_type WHEN 'daily' THEN UTC_DATE() WHEN 'weekly' THEN DATE_SUB(UTC_DATE(),INTERVAL WEEKDAY(UTC_DATE()) DAY) ELSE DATE_FORMAT(UTC_DATE(),'%Y-%m-01') END
+       GROUP BY scope_id, period_type`, ids,
+    ))[0] : [];
+    const rollingRows = ids.length ? (await getPool().execute<RowDataPacket[]>(
+      `SELECT scope_id AS plugId, CAST(SUM(download_bytes) AS CHAR) AS downloadBytes,
+              CAST(SUM(upload_bytes) AS CHAR) AS uploadBytes,
+              CAST(SUM(download_bytes+upload_bytes) AS CHAR) AS usedBytes
+       FROM period_usage_totals WHERE scope_type='free_plug' AND period_type='daily'
+         AND scope_id IN (${ids.map(() => "?").join(",")})
+         AND period_start BETWEEN DATE_SUB(UTC_DATE(),INTERVAL 6 DAY) AND UTC_DATE()
+       GROUP BY scope_id`, ids,
+    ))[0] : [];
+    const usageByPlug = new Map<string, PeriodUsage>();
+    const directionsByPlug = new Map<string, Map<string, { downloadBytes: string; uploadBytes: string }>>();
+    for (const row of periodRows) {
+      const plugId = String(row.plugId);
+      const usage = usageByPlug.get(plugId) ?? emptyPeriodUsage();
+      const period = String(row.periodType) as keyof PeriodUsage;
+      if (USAGE_PERIODS.includes(period)) usage[period] = String(row.usedBytes ?? "0");
+      usageByPlug.set(plugId, usage);
+      const directions = directionsByPlug.get(plugId) ?? new Map<string, { downloadBytes: string; uploadBytes: string }>();
+      directions.set(period, { downloadBytes: String(row.downloadBytes ?? "0"), uploadBytes: String(row.uploadBytes ?? "0") });
+      directionsByPlug.set(plugId, directions);
+    }
+    const rollingByPlug = new Map(rollingRows.map((row) => [String(row.plugId), {
+      downloadBytes: String(row.downloadBytes ?? "0"), uploadBytes: String(row.uploadBytes ?? "0"),
+      usedBytes: String(row.usedBytes ?? "0"),
+    }]));
+    const grouped = new Map<string, { row: RowDataPacket; activeServer: boolean; serverRevision: string }>();
+    for (const row of rows) {
+      const id = String(row.id);
+      const current = grouped.get(id) ?? { row, activeServer: false, serverRevision: "" };
+      current.activeServer ||= Boolean(row.serverActive);
+      current.serverRevision += `${row.serverId ?? ""}:${row.serverActive ?? ""}:${row.serverUpdatedAt ?? ""};`;
+      grouped.set(id, current);
+    }
+    const revisionParts: string[] = [];
+    const freePlugs = [...grouped.entries()].map(([id, group]) => {
+      const row = group.row;
+      const usedBytes = String(row.usedBytes ?? "0");
+      const quota = freePlugQuota(String(row.dataLimitGb), usedBytes);
+      const periodUsage = usageByPlug.get(id) ?? emptyPeriodUsage();
+      const plugCaps = periodCapsFromRow(row);
+      const managerCaps = periodCapsFromRow(row, "manager");
+      const periodCapReached = allCapsReached(periodUsage, plugCaps) || allCapsReached(periodUsage, managerCaps);
+      const expiresAt = new Date(new Date(row.createdAt as string | Date).getTime() + Number(row.durationSeconds ?? Number(row.days) * 86400) * 1000).toISOString();
+      const expired = Date.now() >= Date.parse(expiresAt);
+      const plugExpired = !Boolean(row.plugActive) || !group.activeServer || quota.plugExpired || periodCapReached || expired;
+      const periodDirections = directionsByPlug.get(id);
+      const daily = periodDirections?.get("daily") ?? { downloadBytes: "0", uploadBytes: "0" };
+      const rolling = rollingByPlug.get(id) ?? { downloadBytes: "0", uploadBytes: "0", usedBytes: "0" };
+      revisionParts.push([id, row.plugActive, row.plugUpdatedAt, row.managerUpdatedAt, row.dataLimitGb, row.durationSeconds, row.days,
+        row.dailyLimitBytes, row.weeklyLimitBytes, row.monthlyLimitBytes, row.managerDailyLimitBytes,
+        row.managerWeeklyLimitBytes, row.managerMonthlyLimitBytes, group.serverRevision].map(String).join("|"));
+      return { id, sharedUsageBytes: usedBytes, dataLimitBytes: quota.dataLimitBytes,
+        remainingBytes: quota.remainingBytes, plugExpired, periodCapReached, periodUsage,
+        dailyDownloadBytes: daily.downloadBytes, dailyUploadBytes: daily.uploadBytes,
+        rollingSevenDaysDownloadBytes: rolling.downloadBytes, rollingSevenDaysUploadBytes: rolling.uploadBytes,
+        rollingSevenDaysUsedBytes: rolling.usedBytes,
+        plugPeriods: periodStatus(periodUsage, plugCaps), managerPeriods: periodStatus(periodUsage, managerCaps), expiresAt,
+        available: Boolean(row.plugActive) && group.activeServer };
+    });
+    const revision = createHash("sha256").update(revisionParts.join("\n")).digest("hex");
+    res.json({ revision, freePlugs });
+  } catch {
+    res.status(503).json({ error: "free_plug_sync_unavailable" });
+  }
+});
+
+router.post("/free-plugs/usage", freePlugUsageIpLimiter, freePlugUsageSessionLimiter, async (req, res) => {
   noStore(res);
   const body = freePlugUsageSchema.safeParse(req.body);
   if (!body.success) { res.status(400).json({ error: "invalid_free_plug_usage" }); return; }
@@ -178,7 +286,7 @@ router.post("/free-plugs/usage", freePlugUsageLimiter, async (req, res) => {
     const periodCapReached = allCapsReached(periodUsage, plugCaps) || allCapsReached(periodUsage, managerCaps);
     const plugExpired = Number(plug.active) !== 1 || quota.plugExpired || periodCapReached;
     await connection.commit();
-    res.json({ ok: true, ...quota, plugExpired, periodCapReached, periodUsage, plugPeriods: periodStatus(periodUsage, plugCaps), managerPeriods: periodStatus(periodUsage, managerCaps) });
+    res.json({ ok: true, ...quota, sharedUsageBytes: quota.usedBytes, plugExpired, periodCapReached, periodUsage, plugPeriods: periodStatus(periodUsage, plugCaps), managerPeriods: periodStatus(periodUsage, managerCaps) });
   } catch {
     await connection.rollback().catch(() => undefined);
     res.status(503).json({ error: "free_plug_usage_unavailable" });
@@ -211,6 +319,42 @@ router.get("/free-plugs/messages", publicFreePlugLimiter, async (req, res) => {
 });
 
 router.use("/customer", deviceApiLimiter);
+
+// Tiny policy/config revision check for frequent Nexus Lite polling. Full encrypted
+// configurations are downloaded only after this revision changes.
+router.get("/customer/sync", async (req, res) => {
+  noStore(res);
+  const deviceId = normalizeCustomerDeviceId(req.get("x-device-id"));
+  if (!deviceId) { res.status(401).json({ error: "invalid_device_id" }); return; }
+  try {
+    const [bans] = await getPool().execute<RowDataPacket[]>("SELECT device_id FROM banned_devices WHERE device_id = ? LIMIT 1", [deviceId]);
+    if (bans.length) { res.status(403).json({ error: "device_banned" }); return; }
+    const [rows] = await getPool().execute<RowDataPacket[]>(
+      `SELECT c.id AS customerId, c.active AS customerActive, c.server_id AS serverId,
+              c.expires_at AS expiresAt, CAST(c.data_limit_bytes AS CHAR) AS dataLimitBytes,
+              c.updated_at AS customerUpdatedAt, s.protocol, s.active AS serverActive,
+              s.updated_at AS serverUpdatedAt, manager.updated_at AS managerUpdatedAt,
+              CAST(COALESCE((SELECT SUM(u.download_bytes) + SUM(u.upload_bytes)
+                             FROM customer_usage_sessions u WHERE u.customer_id = c.id), 0) AS CHAR) AS usedBytes
+       FROM vpn_customers c JOIN vpn_servers s ON s.id = c.server_id
+       JOIN manager_period_limits manager ON manager.setting_id = 1
+       WHERE c.device_id = ? LIMIT 1`, [deviceId],
+    );
+    const customer = rows[0];
+    if (!customer) { res.json({ state: "unassigned", revision: "unassigned" }); return; }
+    const [grants] = await getPool().execute<RowDataPacket[]>(
+      "SELECT server_id AS serverId FROM customer_server_access WHERE customer_id = ? ORDER BY server_id",
+      [customer.customerId],
+    );
+    const grantRevision = grants.map((row) => String(row.serverId)).join(",");
+    const revision = createHash("sha256").update([customer.customerId, customer.customerActive, customer.serverId, customer.protocol,
+      customer.expiresAt, customer.dataLimitBytes, customer.usedBytes, customer.customerUpdatedAt,
+      customer.serverActive, customer.serverUpdatedAt, customer.managerUpdatedAt, grantRevision].map(String).join("|")).digest("hex");
+    res.json({ state: "assigned", revision });
+  } catch {
+    res.status(503).json({ error: "customer_sync_unavailable" });
+  }
+});
 
 router.post("/customer/login", async (_req, res) => {
   noStore(res);
@@ -345,6 +489,8 @@ router.get("/customer/server-configs", requireCustomer, async (_req, res) => {
        FROM customer_server_access access
        JOIN vpn_servers s ON s.id = access.server_id
        WHERE access.customer_id = ? AND s.active = TRUE
+         AND (NOT EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_users au ON au.user_id = c.created_by_user_id AND au.role = 'admin' WHERE c.id = access.customer_id)
+              OR EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_server_access asa ON asa.admin_user_id = c.created_by_user_id AND asa.server_id = access.server_id WHERE c.id = access.customer_id))
          AND s.protocol IN ('vless', 'v2ray/tcp', 'vless_proxy', 'ssh', 'tls_sni')
          AND s.configuration_ciphertext IS NOT NULL
        ORDER BY s.name ASC`,
@@ -406,7 +552,9 @@ router.post("/customer/server/select", requireCustomer, async (req, res) => {
     );
     const selectedServerId = plugRows[0]?.serverId as string | undefined ?? serverId;
     const [accessRows] = await connection.execute<RowDataPacket[]>(
-      "SELECT server_id AS serverId FROM customer_server_access WHERE customer_id = ? FOR UPDATE",
+      `SELECT access.server_id AS serverId FROM customer_server_access access
+       WHERE access.customer_id = ? AND (NOT EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_users au ON au.user_id = c.created_by_user_id AND au.role = 'admin' WHERE c.id = access.customer_id)
+       OR EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_server_access asa ON asa.admin_user_id = c.created_by_user_id AND asa.server_id = access.server_id WHERE c.id = access.customer_id)) FOR UPDATE`,
       [customer.customerId],
     );
     const assignedServerIds = accessRows.map((row) => row.serverId as string);
@@ -510,12 +658,24 @@ router.get("/customer/usage", requireCustomer, async (_req, res) => {
       `SELECT period_type AS periodType, CAST(SUM(download_bytes) AS CHAR) AS downloadBytes, CAST(SUM(upload_bytes) AS CHAR) AS uploadBytes
        FROM period_usage_totals WHERE scope_type='customer_server' AND customer_id=? AND server_id=?
        AND period_start = CASE period_type WHEN 'daily' THEN UTC_DATE() WHEN 'weekly' THEN DATE_SUB(UTC_DATE(), INTERVAL WEEKDAY(UTC_DATE()) DAY) ELSE DATE_FORMAT(UTC_DATE(), '%Y-%m-01') END GROUP BY period_type`, [customer.customerId, customer.serverId]);
+    // Display windows deliberately aggregate every assigned server. The daily buckets preserve exact UTC-day usage;
+    // summing today plus the previous six dates makes the UI's "7 days" a rolling seven-day window, not week-to-date.
+    const [dailyRows] = await getPool().execute<RowDataPacket[]>(
+      `SELECT period_start AS periodStart, CAST(SUM(download_bytes) AS CHAR) AS downloadBytes, CAST(SUM(upload_bytes) AS CHAR) AS uploadBytes
+       FROM period_usage_totals WHERE scope_type='customer_server' AND customer_id=? AND period_type='daily'
+         AND period_start BETWEEN DATE_SUB(UTC_DATE(), INTERVAL 6 DAY) AND UTC_DATE() GROUP BY period_start`, [customer.customerId]);
+    const today = new Date().toISOString().slice(0, 10);
+    const { daily, rollingSevenDays } = aggregateCustomerUsageWindow(dailyRows.map((row) => ({
+      periodStart: row.periodStart as string | Date,
+      downloadBytes: String(row.downloadBytes ?? "0"),
+      uploadBytes: String(row.uploadBytes ?? "0"),
+    })), today);
     const usage: Record<string,{downloadBytes:string;uploadBytes:string}> = { daily:{downloadBytes:'0',uploadBytes:'0'}, weekly:{downloadBytes:'0',uploadBytes:'0'}, monthly:{downloadBytes:'0',uploadBytes:'0'} };
     for (const row of periodRows) usage[String(row.periodType)] = {downloadBytes:String(row.downloadBytes),uploadBytes:String(row.uploadBytes)};
     const limits: Record<string, string | null> = { daily: customer.dailyLimitBytes as string|null, weekly: customer.weeklyLimitBytes as string|null, monthly: customer.monthlyLimitBytes as string|null };
     const periods = Object.fromEntries(USAGE_PERIODS.map((p) => { const used=(BigInt(usage[p].downloadBytes)+BigInt(usage[p].uploadBytes)).toString(); return [p,{...usage[p],usedBytes:used,limitBytes:limits[p],remainingBytes:remainingPeriodBytes(used,limits[p]),resetAt:periodEndExclusiveUtc(p as any,new Date()),reached:capReached(used,limits[p])}]; }));
     const downloadBytes=String(totals[0]?.downloadBytes??'0'), uploadBytes=String(totals[0]?.uploadBytes??'0');
-    res.json({ serverId: customer.serverId, downloadBytes: String(selectedTotals[0]?.downloadBytes ?? "0"), uploadBytes: String(selectedTotals[0]?.uploadBytes ?? "0"), lifetimeUsedBytes:(BigInt(downloadBytes)+BigInt(uploadBytes)).toString(), allServersDownloadBytes: downloadBytes, allServersUploadBytes: uploadBytes, periods, managerPeriodUsage: customer.periodUsage, managerPeriods: customer.managerPeriodStatus, serverPeriodCapReached: customer.serverPeriodCapReached, managerPeriodCapReached: customer.managerPeriodCapReached, ...customerUsageQuota((BigInt(downloadBytes)+BigInt(uploadBytes)).toString(),String(customer.dataLimitBytes??'0')) });
+    res.json({ serverId: customer.serverId, downloadBytes: String(selectedTotals[0]?.downloadBytes ?? "0"), uploadBytes: String(selectedTotals[0]?.uploadBytes ?? "0"), lifetimeUsedBytes:(BigInt(downloadBytes)+BigInt(uploadBytes)).toString(), allServersDownloadBytes: downloadBytes, allServersUploadBytes: uploadBytes, dailyDownloadBytes: daily.downloadBytes, dailyUploadBytes: daily.uploadBytes, weeklyDownloadBytes: rollingSevenDays.downloadBytes.toString(), weeklyUploadBytes: rollingSevenDays.uploadBytes.toString(), rollingSevenDays: { downloadBytes: rollingSevenDays.downloadBytes.toString(), uploadBytes: rollingSevenDays.uploadBytes.toString(), usedBytes: (rollingSevenDays.downloadBytes + rollingSevenDays.uploadBytes).toString() }, periods, managerPeriodUsage: customer.periodUsage, managerPeriods: customer.managerPeriodStatus, serverPeriodCapReached: customer.serverPeriodCapReached, managerPeriodCapReached: customer.managerPeriodCapReached, ...customerUsageQuota((BigInt(downloadBytes)+BigInt(uploadBytes)).toString(),String(customer.dataLimitBytes??'0')) });
   } catch { res.status(503).json({ error: "customer_usage_unavailable" }); }
 });
 
@@ -530,7 +690,8 @@ router.post("/customer/usage", requireCustomer, async (req, res) => {
     await connection.beginTransaction();
     const [lockedCustomers] = await connection.execute<RowDataPacket[]>("SELECT id FROM vpn_customers WHERE id = ? FOR UPDATE", [customer.customerId]);
     if (!lockedCustomers[0]) { await connection.rollback(); res.status(404).json({ error: "device_assignment_not_found" }); return; }
-    const [grants]=await connection.execute<RowDataPacket[]>("SELECT server_id FROM customer_server_access WHERE customer_id=? AND server_id=? LIMIT 1 FOR UPDATE",[customer.customerId,body.serverId]);
+    const [grants]=await connection.execute<RowDataPacket[]>(`SELECT access.server_id FROM customer_server_access access WHERE access.customer_id=? AND access.server_id=?
+      AND (NOT EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_users au ON au.user_id=c.created_by_user_id AND au.role='admin' WHERE c.id=access.customer_id) OR EXISTS (SELECT 1 FROM vpn_customers c JOIN admin_server_access asa ON asa.admin_user_id=c.created_by_user_id AND asa.server_id=access.server_id WHERE c.id=access.customer_id)) LIMIT 1 FOR UPDATE`,[customer.customerId,body.serverId]);
     if(!grants[0]){await connection.rollback();res.status(403).json({error:'server_not_assigned_or_inactive'});return;}
     const usageRowId=customerUsageRowId(customer.customerId as string,body.usageSessionId);
     const [prior]=await connection.execute<RowDataPacket[]>("SELECT server_id AS serverId, CAST(download_bytes AS CHAR) AS downloadBytes, CAST(upload_bytes AS CHAR) AS uploadBytes FROM customer_usage_sessions WHERE session_id=? AND customer_id=? FOR UPDATE",[usageRowId,customer.customerId]);

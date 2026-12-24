@@ -1,5 +1,5 @@
 {
-  "name": "nexuslite-panel-website",
+  "name": "vpncontrol",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -7,9 +7,12 @@
   "scripts": {
     "dev": "tsx watch src/server/index.ts",
     "build": "tsc --noEmit && vite build",
+    "panel:update:stage": "./android/gradlew -p android :panel:assembleDebug && node scripts/stage-panel-apk-update.mjs",
+    "app:update:stage": "./android/gradlew -p android :app:assembleDebug && node scripts/stage-app-apk-update.mjs",
     "start": "tsx src/server/index.ts",
     "db:migrate": "tsx src/server/migrate.ts",
-    "test": "tsx --test src/server/customer-scope.test.ts src/server/customer-servers.test.ts src/server/customer-usage.test.ts src/server/customer-device.test.ts src/server/customer-config.test.ts src/server/v2ray-tcp.test.ts src/server/free-plug-usage.test.ts src/server/data-limits.test.ts src/server/usage-week.test.ts src/server/server-config-validation.test.ts src/server/activity-scope.test.ts src/client/activity-speed.test.ts src/client/activity-presence.test.ts src/server/server-display.test.ts src/server/period-limits.test.ts"
+    "test": "tsx --test src/server/customer-scope.test.ts src/server/customer-servers.test.ts src/server/customer-usage.test.ts src/server/customer-device.test.ts src/server/customer-config.test.ts src/server/v2ray-tcp.test.ts src/server/free-plug-usage.test.ts src/server/free-plug-schema.test.ts src/server/data-limits.test.ts src/server/usage-week.test.ts src/server/server-config-validation.test.ts src/server/activity-scope.test.ts src/client/activity-speed.test.ts src/client/activity-presence.test.ts src/server/server-display.test.ts src/server/period-limits.test.ts",
+    "test:integration": "tsx --test src/server/free-plug-integration.test.ts"
   },
   "dependencies": {
     "@vitejs/plugin-react": "4.5.0",
@@ -29,7 +32,6 @@
     "@types/node": "22.15.30",
     "@types/react": "19.1.6",
     "@types/react-dom": "19.1.6",
-    "railway": "^3.26.0",
     "typescript": "5.8.3",
     "vite": "6.3.5"
   }

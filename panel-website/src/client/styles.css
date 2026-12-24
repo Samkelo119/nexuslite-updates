@@ -185,6 +185,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .revoke-button:hover, .reject-button:hover { background: rgba(173, 68, 76, .2); }
 .management-card-actions { gap: 7px; }
 .management-card-actions button, .management-actions button { font-size: 10px; }
+.copy-device-id { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin: 3px 0 0 5px; padding: 4px; border: 1px solid rgba(105, 167, 237, .24); border-radius: 6px; background: rgba(61, 126, 199, .12); color: #91c2ff; vertical-align: middle; cursor: pointer; }
+.copy-device-id svg { width: 14px; height: 14px; }
+.copy-device-id:hover { background: rgba(61, 126, 199, .25); border-color: rgba(105, 167, 237, .48); }
+.copy-device-id:focus-visible { outline: 2px solid #91c2ff; outline-offset: 2px; }
 
 .toolbar { min-height: 52px; padding: 0 20px; border-color: rgba(163, 188, 219, .1); background: rgba(8, 16, 28, .35); }
 .tabs { gap: 20px; }

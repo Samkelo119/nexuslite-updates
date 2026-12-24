@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const broadcastAudienceSchema = z.enum(["customers", "free_plugs", "all"]).default("customers");
+export const broadcastAudienceSchema = z.enum(["customers", "free_plugs", "all", "all_users"]).default("customers");
 export const broadcastRequestSchema = z.object({
   message: z.string().trim().min(1).max(1000),
   audience: broadcastAudienceSchema,
@@ -10,11 +10,15 @@ export const broadcastRequestSchema = z.object({
 export type BroadcastAudience = z.infer<typeof broadcastAudienceSchema>;
 
 export function broadcastWritesCustomers(audience: BroadcastAudience): boolean {
-  return audience === "customers" || audience === "all";
+  return audience === "customers" || audience === "all" || audience === "all_users";
 }
 
 export function broadcastWritesFreePlugs(audience: BroadcastAudience): boolean {
-  return audience === "free_plugs" || audience === "all";
+  return audience === "free_plugs" || audience === "all" || audience === "all_users";
+}
+
+export function broadcastUsesAllCustomerWorkspaces(audience: BroadcastAudience): boolean {
+  return audience === "all_users";
 }
 
 export function broadcastAudienceAllowedForRole(role: string | undefined, audience: BroadcastAudience): boolean {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { measureActivitySpeeds, type ActivitySpeed, type ActivitySpeedSnapshot } from "./activity-speed.js";
 import { getOnlineActivityDeviceIds } from "./activity-presence.js";
 
-type Role = "owner" | "admin";
+type Role = "owner" | "super_admin" | "admin";
 type Section = "overview" | "activity" | "customers" | "servers" | "team" | "manager";
 type ManagerLimitKey = "customerDailyLimitBytes" | "customerWeeklyLimitBytes" | "customerMonthlyLimitBytes" | "tweaksDailyLimitBytes" | "tweaksWeeklyLimitBytes" | "tweaksMonthlyLimitBytes";
 type ManagerLimits = Record<ManagerLimitKey, string | null> & { updatedAt?: string | null };
@@ -26,10 +26,11 @@ function managerValueFromBytes(bytes: string | null): { amount: string; unit: "K
 type TlsSniPanelConfig = { name: string; address: string; port: string; host: string; sni: string; insecure: boolean; pin: string; utls: string; server: string; token: string; pinnedHere: boolean; ipv6: boolean; hostHeadersText: string };
 const emptyTlsSniPanelConfig: TlsSniPanelConfig = { name: "", address: "", port: "443", host: "", sni: "", insecure: false, pin: "", utls: "Android", server: "", token: "", pinnedHere: false, ipv6: false, hostHeadersText: "" };
 type Server = { id: string; name: string; protocol: "vless" | "v2ray/tcp" | "vless_proxy" | "ssh" | "tls_sni"; active: boolean; speedTier: "FAST" | "SLOW"; serverMessage: string; createdAt?: string };
-type FreePlug = { id: string; name: string; servers?: Array<{ serverId: string; serverName: string; protocol: Server["protocol"]; active: boolean }>; serverId: string; serverName: string; protocol: Server["protocol"]; serverActive: boolean; speedTier: "FAST" | "SLOW"; serverMessage: string; days: number; dataLimitGb: string; dataLimitBytes: string; usedBytes: string; weeklyUsedBytes: string; remainingBytes: string; plugExpired: boolean; usageAvailable?: boolean; active: boolean; note?: string };
+type FreePlug = { id: string; name: string; servers?: Array<{ serverId: string; serverName: string; protocol: Server["protocol"]; active: boolean }>; serverId: string; serverName: string; protocol: Server["protocol"]; serverActive: boolean; speedTier: "FAST" | "SLOW"; serverMessage: string; days: number; durationSeconds?: number; dataLimitGb: string; dataLimitBytes: string; usedBytes: string; todayUsedBytes?: string; rollingSevenDaysUsedBytes?: string; weeklyUsedBytes: string; remainingBytes: string; plugExpired: boolean; usageAvailable?: boolean; active: boolean; note?: string };
 type Customer = {
   id: string;
   name: string;
+  deviceId?: string | null;
   deviceLinked: boolean;
   note: string;
   serverId: string;
@@ -41,13 +42,17 @@ type Customer = {
   dataLimitBytes: string;
   downloadBytes: string;
   uploadBytes: string;
+  todayDownloadBytes?: string;
+  todayUploadBytes?: string;
+  rollingSevenDaysDownloadBytes?: string;
+  rollingSevenDaysUploadBytes?: string;
   lifetimeDownloadBytes?: string;
   lifetimeUploadBytes?: string;
   lastSeenAt: string | null;
   active: boolean;
   status: "active" | "expired" | "suspended";
 };
-type PanelAccount = { userId: string; username: string; role: Role; codeLogin: boolean; credentialActive: boolean; accountActive: boolean; createdAt?: string };
+type PanelAccount = { userId: string; username: string; role: Role; codeLogin: boolean; credentialActive: boolean; accountActive: boolean; serverIds?: string[]; createdAt?: string };
 type OverviewSession = { sessionId: string; label: string; serverName: string; downloadBytes: string; uploadBytes: string; updatedAt: string; source: "customer" | "free_plug" };
 type OverviewData = {
   reportingWindowSeconds: number;
@@ -80,7 +85,7 @@ type ActivityData = {
 type FreePlugActivitySummary = { freePlugId: string; plugName: string; serverName: string; sessionCount: number; updatedAt: string };
 type CustomerFilter = "all" | "attention" | "active" | "expiring" | "near-limit" | "stale" | "expired" | "suspended";
 type CustomerSort = "expiry" | "usage" | "recent" | "name";
-type BroadcastAudience = "customers" | "free_plugs" | "all";
+type BroadcastAudience = "customers" | "free_plugs" | "all" | "all_users";
 type PanelDialog = { kind: "confirm"; title: string; message: string; confirmLabel: string } | { kind: "input"; title: string; message: string; inputLabel: string; defaultValue: string; confirmLabel: string };
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -203,9 +208,20 @@ function daysUntilExpiry(customer: Customer): number {
 function noRecentCheckIn(customer: Customer): boolean {
   return !customer.lastSeenAt || Date.now() - new Date(customer.lastSeenAt).getTime() > 7 * 86_400_000;
 }
+function reportAgeLabel(value: string): string {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "age unknown";
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1_000));
+  return seconds < 60 ? `${seconds}s ago` : `${Math.floor(seconds / 60)}m ago`;
+}
+function reportWindowLabel(seconds: number): string {
+  return seconds < 60 ? `${seconds} seconds` : `${Math.round(seconds / 60)} minutes`;
+}
 
 export default function Management({ role, section, onNavigate }: { role: Role; section: Section; onNavigate: (section: Section) => void }) {
   const isOwner = role === "owner";
+  const isSuperAdmin = role === "super_admin";
+  const canManageResources = isOwner || isSuperAdmin;
   const [servers, setServers] = useState<Server[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [deviceBans, setDeviceBans] = useState<Array<{ deviceId: string; reason: string; bannedAt: string }>>([]);
@@ -215,6 +231,9 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   const [plugServerId, setPlugServerId] = useState("");
   const [plugServerIds, setPlugServerIds] = useState<string[]>([]);
   const [plugDays, setPlugDays] = useState("30");
+  const [plugHours, setPlugHours] = useState("0");
+  const [plugMinutes, setPlugMinutes] = useState("0");
+  const [plugSeconds, setPlugSeconds] = useState("0");
   const [plugDataGb, setPlugDataGb] = useState("10");
   const [plugDataUnit, setPlugDataUnit] = useState<"KB" | "MB" | "GB" | "TB">("GB");
   const [customerDataUnit, setCustomerDataUnit] = useState<"KB" | "MB" | "GB" | "TB">("GB");
@@ -232,12 +251,17 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   const [adjustDataAmount, setAdjustDataAmount] = useState("0");
   const [adjustDataUnit, setAdjustDataUnit] = useState<"KB" | "MB" | "GB" | "TB">("GB");
   const [editPlugDays, setEditPlugDays] = useState("30");
+  const [editPlugHours, setEditPlugHours] = useState("0");
+  const [editPlugMinutes, setEditPlugMinutes] = useState("0");
+  const [editPlugSeconds, setEditPlugSeconds] = useState("0");
   const [editPlugDataGb, setEditPlugDataGb] = useState("10");
   const [editPlugNote, setEditPlugNote] = useState("");
   const [editPlugSpeedTier, setEditPlugSpeedTier] = useState<"FAST" | "SLOW">("FAST");
   const [accounts, setAccounts] = useState<PanelAccount[]>([]);
   const [selectedAdmin, setSelectedAdmin] = useState<PanelAccount | null>(null);
-  const ownerUserId = isOwner ? selectedAdmin?.userId : undefined;
+  const [serverAccessAdmin, setServerAccessAdmin] = useState<PanelAccount | null>(null);
+  const [adminServerSelection, setAdminServerSelection] = useState<string[]>([]);
+  const ownerUserId = (isOwner || isSuperAdmin) ? selectedAdmin?.userId : undefined;
   const scopedCustomerPath = (path: string) => ownerUserId ? `${path}${path.includes("?") ? "&" : "?"}ownerUserId=${encodeURIComponent(ownerUserId)}` : path;
   const [customerSearch, setCustomerSearch] = useState("");
   const [customerFilter, setCustomerFilter] = useState<CustomerFilter>("all");
@@ -251,9 +275,12 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   const [overviewError, setOverviewError] = useState("");
   const [overviewRefreshing, setOverviewRefreshing] = useState(false);
   const [activityData, setActivityData] = useState<ActivityData | null>(null);
+  const [activityError, setActivityError] = useState("");
   const [activityRates, setActivityRates] = useState<Record<string, ActivitySpeed>>({});
   const [activityReadyEntities, setActivityReadyEntities] = useState<Set<string>>(new Set());
   const activitySpeedSnapshots = useRef<Map<string, ActivitySpeedSnapshot>>(new Map());
+  const activityRequestInFlight = useRef(false);
+  const freePlugRefreshInFlight = useRef(false);
   const [panelDialog, setPanelDialog] = useState<PanelDialog | null>(null);
   const [panelDialogValue, setPanelDialogValue] = useState("");
   const panelDialogResolver = useRef<((value: string | null) => void) | null>(null);
@@ -266,6 +293,9 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   const [serverId, setServerId] = useState("");
   const [customerServerIds, setCustomerServerIds] = useState<string[]>([]);
   const [customerDurationDays, setCustomerDurationDays] = useState("30");
+  const [customerDurationHours, setCustomerDurationHours] = useState("0");
+  const [customerDurationMinutes, setCustomerDurationMinutes] = useState("0");
+  const [customerDurationSeconds, setCustomerDurationSeconds] = useState("0");
   const [dataLimitGb, setDataLimitGb] = useState("10");
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [messageCustomer, setMessageCustomer] = useState<Customer | null>(null);
@@ -296,6 +326,9 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   const [sshPassword, setSshPassword] = useState("");
   const [sshPrivateKey, setSshPrivateKey] = useState("");
   const [adminName, setAdminName] = useState("");
+  const [superAdminName, setSuperAdminName] = useState("");
+  const [superAdminUsername, setSuperAdminUsername] = useState("");
+  const [superAdminPassword, setSuperAdminPassword] = useState("");
   const [generatedAccessCode, setGeneratedAccessCode] = useState("");
   const [generatedAccessName, setGeneratedAccessName] = useState("");
   const [managerForm, setManagerForm] = useState<ManagerLimitForm>(emptyManagerForm);
@@ -312,46 +345,56 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
       return;
     }
     if (section === "activity") {
-      const result = await api<ActivityData>("/api/admin/activity");
-      setActivityData(result);
-      const samples = [
-        ...result.sessions.map((session) => ({
-          sessionId: `customer:${session.sessionId}`,
-          entityId: `device:${session.deviceId}`,
-          downloadBytes: session.downloadBytes,
-          uploadBytes: session.uploadBytes,
-          updatedAt: session.updatedAt,
-        })),
-        ...result.freePlugSessions.map((session) => ({
-          sessionId: `free-plug:${session.sessionId}`,
-          entityId: `plug:${session.freePlugId}`,
-          downloadBytes: session.downloadBytes,
-          uploadBytes: session.uploadBytes,
-          updatedAt: session.updatedAt,
-        })),
-      ];
-      const measured = measureActivitySpeeds(samples, activitySpeedSnapshots.current, Date.now());
-      activitySpeedSnapshots.current = measured.snapshots;
-      setActivityRates(measured.rates);
-      setActivityReadyEntities(measured.readyEntities);
+      if (activityRequestInFlight.current) return;
+      activityRequestInFlight.current = true;
+      try {
+        const result = await api<ActivityData>(scopedCustomerPath("/api/admin/activity"));
+        setActivityData(result);
+        setActivityError("");
+        const samples = [
+          ...result.sessions.map((session) => ({
+            sessionId: `customer:${session.sessionId}`,
+            entityId: `device:${session.deviceId}`,
+            downloadBytes: session.downloadBytes,
+            uploadBytes: session.uploadBytes,
+            updatedAt: session.updatedAt,
+          })),
+          ...result.freePlugSessions.map((session) => ({
+            sessionId: `free-plug:${session.sessionId}`,
+            entityId: `plug:${session.freePlugId}`,
+            downloadBytes: session.downloadBytes,
+            uploadBytes: session.uploadBytes,
+            updatedAt: session.updatedAt,
+          })),
+        ];
+        const measured = measureActivitySpeeds(samples, activitySpeedSnapshots.current, Date.now());
+        activitySpeedSnapshots.current = measured.snapshots;
+        setActivityRates(measured.rates);
+        setActivityReadyEntities(measured.readyEntities);
+      } catch (cause) {
+        setActivityError(cause instanceof Error ? cause.message : "Activity refresh failed; showing the last successful snapshot.");
+        throw cause;
+      } finally {
+        activityRequestInFlight.current = false;
+      }
       return;
     }
     if (section === "overview" || section === "customers" || section === "servers") {
       const weekStart = encodeURIComponent(localWeekStartIso());
       const [serverResult, customerResult] = await Promise.all([
         api<{ servers: Server[] }>("/api/admin/servers"),
-        api<{ customers: Customer[] }>(scopedCustomerPath(`/api/admin/customers?weekStart=${weekStart}`)),
+        api<{ customers: Customer[] }>(scopedCustomerPath(`/api/admin/customers?weekStart=${weekStart}&q=${encodeURIComponent(customerSearch.trim())}`)),
       ]);
       setServers(serverResult.servers);
       setCustomers(customerResult.customers);
       const plugResult = await api<{ freePlugs: FreePlug[] }>(`/api/admin/free-plugs?weekStart=${weekStart}`);
       setFreePlugs(plugResult.freePlugs);
       if (isOwner) { const banResult = await api<{ bans: typeof deviceBans }>("/api/admin/device-bans"); setDeviceBans(banResult.bans); }
-    } else if (isOwner) {
-      const result = await api<{ accounts: PanelAccount[] }>("/api/admin/team");
-      setAccounts(result.accounts);
+    } else if (isOwner || isSuperAdmin) {
+      const [result, serverResult] = await Promise.all([api<{ accounts: PanelAccount[] }>("/api/admin/team"), api<{ servers: Server[] }>("/api/admin/servers")]);
+      setAccounts(result.accounts); setServers(serverResult.servers);
     }
-  }, [isOwner, ownerUserId, section]);
+  }, [customerSearch, isOwner, isSuperAdmin, ownerUserId, section]);
 
   async function saveManagerLimits(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setBusy(true); setError(""); setSuccess("");
@@ -368,7 +411,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
 
   const refreshOverview = useCallback(async () => {
     try {
-      const result = await api<OverviewData>("/api/admin/overview");
+      const result = await api<OverviewData>(scopedCustomerPath("/api/admin/overview"));
       setOverviewData(result);
       setOverviewError("");
     } catch (cause) {
@@ -435,9 +478,9 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : "Could not refresh Activity data.");
       }
-      if (active) timer = window.setTimeout(() => void poll(), 5_000);
+      if (active) timer = window.setTimeout(() => void poll(), 3_000);
     };
-    timer = window.setTimeout(() => void poll(), 5_000);
+    timer = window.setTimeout(() => void poll(), 3_000);
     return () => { active = false; window.clearTimeout(timer); };
   }, [section, load]);
 
@@ -448,6 +491,28 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [section, load]);
+
+  useEffect(() => {
+    if (section !== "servers" || !canManageResources) return;
+    let active = true;
+    let timer = 0;
+    const poll = async () => {
+      if (!freePlugRefreshInFlight.current) {
+        freePlugRefreshInFlight.current = true;
+        try {
+          const result = await api<{ freePlugs: FreePlug[] }>("/api/admin/free-plugs");
+          if (active) setFreePlugs(result.freePlugs);
+        } catch (cause) {
+          if (active) setError(cause instanceof Error ? cause.message : "Could not refresh shared TWEAKS usage.");
+        } finally {
+          freePlugRefreshInFlight.current = false;
+        }
+      }
+      if (active) timer = window.setTimeout(() => void poll(), 3_000);
+    };
+    timer = window.setTimeout(() => void poll(), 3_000);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [section, canManageResources]);
 
   useEffect(() => {
     if (section !== "customers") return;
@@ -502,11 +567,13 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     event.preventDefault();
     setBusy(true); setError(""); setSuccess("");
     try {
-      const customerExpiry = new Date();
-      customerExpiry.setDate(customerExpiry.getDate() + Number(customerDurationDays));
+      const durationFields = [customerDurationDays, customerDurationHours, customerDurationMinutes, customerDurationSeconds].map(Number);
+      if (durationFields.some((value) => !Number.isInteger(value) || value < 0)) throw new Error("Duration components must be whole numbers that are zero or greater.");
+      const durationSeconds = Number(customerDurationDays) * 86400 + Number(customerDurationHours) * 3600 + Number(customerDurationMinutes) * 60 + Number(customerDurationSeconds);
+      if (!Number.isSafeInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 3153600000) throw new Error("Duration must be between 1 second and 36,500 days.");
       await api("/api/admin/customers", {
         method: "POST",
-        body: JSON.stringify({ name: customerName, deviceId: customerDeviceId.trim(), note: customerNote, serverId, serverIds: customerServerIds, expiresAt: customerExpiry.toISOString().slice(0, 10), dataLimitBytes: amountToBytes(dataLimitGb, customerDataUnit), ...(ownerUserId ? { ownerUserId } : {}) }),
+        body: JSON.stringify({ name: customerName, deviceId: customerDeviceId.trim(), note: customerNote, serverId, serverIds: customerServerIds, durationSeconds, dataLimitBytes: amountToBytes(dataLimitGb, customerDataUnit), ...(ownerUserId ? { ownerUserId } : {}) }),
       });
       setCustomerName(""); setCustomerDeviceId(""); setCustomerNote("");
       setCustomerServerIds([]); setServerId("");
@@ -670,7 +737,9 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     event.preventDefault();
     const message = broadcastMessage.trim();
     if (!message) return;
-    const audienceDescription = broadcastAudience === "customers"
+    const audienceDescription = broadcastAudience === "all_users"
+      ? "all active customer accounts across every workspace and apps using active shared TWEAKS"
+      : broadcastAudience === "customers"
       ? (selectedAdmin ? `all currently active customer accounts created by ${selectedAdmin.username}` : "all currently active customer accounts in this workspace")
       : broadcastAudience === "free_plugs"
         ? "apps using active shared TWEAKS"
@@ -678,13 +747,15 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     if (!await openPanelConfirm("Confirm broadcast", `Send this message to ${audienceDescription}?\n\n${message}`, "Send broadcast")) return;
     setBusy(true); setError(""); setSuccess("");
     try {
-      const result = await api<{ recipientCount: number }>("/api/admin/messages/broadcast", {
+      const result = await api<{ recipientCount?: number; customerRecipientCount?: number; activePublicPlugCount?: number }>("/api/admin/messages/broadcast", {
         method: "POST",
-        body: JSON.stringify({ message, audience: broadcastAudience === "all" ? "all" : broadcastAudience, ...(ownerUserId ? { ownerUserId } : {}) }),
+        body: JSON.stringify({ message, audience: broadcastAudience, ...(ownerUserId && broadcastAudience !== "all_users" ? { ownerUserId } : {}) }),
       });
       setBroadcastMessage("");
       setBroadcastDialogOpen(false);
-      setSuccess(broadcastAudience === "customers"
+      setSuccess(broadcastAudience === "all_users"
+        ? `Broadcast sent to ${result.customerRecipientCount ?? 0} active customer account${result.customerRecipientCount === 1 ? "" : "s"} across all workspaces and to apps using active shared TWEAKS. It will appear in Messages with a notification on the next successful app check. TWEAKS recipient counts are a plug-count proxy.`
+        : broadcastAudience === "customers"
         ? `Broadcast sent to ${result.recipientCount} active customer account${result.recipientCount === 1 ? "" : "s"}. It will appear in each app inbox when the app next checks for messages.`
         : broadcastAudience === "free_plugs"
           ? "Broadcast sent to apps using active shared TWEAKS. Anonymous TWEAKS user counts may not be known; messages appear when the app next checks for updates."
@@ -703,7 +774,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
 
   async function createFreePlug(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setBusy(true); setError(""); setSuccess("");
-    try { await api("/api/admin/free-plugs", { method: "POST", body: JSON.stringify({ name: plugName, serverId: plugServerIds[0], serverIds: plugServerIds, days: plugDays, dataLimitBytes: amountToBytes(plugDataGb, plugDataUnit), note: plugNote, speedTier: plugSpeedTier }) }); setPlugName(""); setPlugNote(""); setPlugServerIds([]); setPlugServerId(""); setPlugSpeedTier("FAST"); setSuccess("TWEAKS saved. It will appear in Nexus Lite for everyone after their next refresh, including installs without a Device ID assignment."); await load(); }
+    try { const durationFields = [plugDays, plugHours, plugMinutes, plugSeconds].map(Number); if (durationFields.some((value) => !Number.isInteger(value) || value < 0)) throw new Error("Duration components must be whole numbers that are zero or greater."); const durationSeconds = durationFields[0] * 86400 + durationFields[1] * 3600 + durationFields[2] * 60 + durationFields[3]; if (!Number.isSafeInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 3153600000) throw new Error("Duration must be between 1 second and 36,500 days."); await api("/api/admin/free-plugs", { method: "POST", body: JSON.stringify({ name: plugName, serverId: plugServerIds[0], serverIds: plugServerIds, durationSeconds, dataLimitBytes: amountToBytes(plugDataGb, plugDataUnit), note: plugNote, speedTier: plugSpeedTier }) }); setPlugName(""); setPlugDays("30"); setPlugHours("0"); setPlugMinutes("0"); setPlugSeconds("0"); setPlugNote(""); setPlugServerIds([]); setPlugServerId(""); setPlugSpeedTier("FAST"); setSuccess("TWEAKS saved. It will appear in Nexus Lite for everyone after their next refresh, including installs without a Device ID assignment."); await load(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Could not create TWEAKS."); } finally { setBusy(false); }
   }
 
@@ -715,7 +786,9 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
 
   function beginFreePlugEdit(plug: FreePlug) {
     setEditingFreePlug(plug); setEditPlugName(plug.name); setEditPlugServerId(plug.serverId); setEditPlugServerIds((plug.servers?.map((server) => server.serverId) ?? [plug.serverId]));
-    setEditPlugDays(String(plug.days)); setEditPlugDataGb(String(plug.dataLimitGb)); setEditPlugDataUnit("GB"); setEditPlugNote(plug.note ?? "");
+    const totalSeconds = Math.max(1, plug.durationSeconds ?? plug.days * 86400);
+    setEditPlugDays(String(Math.floor(totalSeconds / 86400))); setEditPlugHours(String(Math.floor(totalSeconds % 86400 / 3600))); setEditPlugMinutes(String(Math.floor(totalSeconds % 3600 / 60))); setEditPlugSeconds(String(totalSeconds % 60));
+    setEditPlugDataGb(String(plug.dataLimitGb)); setEditPlugDataUnit("GB"); setEditPlugNote(plug.note ?? "");
     setEditPlugSpeedTier(plug.speedTier ?? "FAST");
     setError(""); setSuccess("");
   }
@@ -725,7 +798,11 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     if (!editingFreePlug) return;
     setBusy(true); setError(""); setSuccess("");
     try {
-      await api(`/api/admin/free-plugs/${editingFreePlug.id}`, { method: "PUT", body: JSON.stringify({ name: editPlugName, serverId: editPlugServerIds[0] ?? editPlugServerId, serverIds: editPlugServerIds, days: editPlugDays, dataLimitBytes: amountToBytes(editPlugDataGb, editPlugDataUnit), active: Boolean(editingFreePlug.active), note: editPlugNote, speedTier: editPlugSpeedTier }) });
+      const components = [editPlugDays, editPlugHours, editPlugMinutes, editPlugSeconds].map(Number);
+      if (components.some((value) => !Number.isInteger(value) || value < 0) || components[1] > 23 || components[2] > 59 || components[3] > 59) throw new Error("Duration components must be whole numbers; hours 0–23 and minutes/seconds 0–59.");
+      const durationSeconds = components[0] * 86400 + components[1] * 3600 + components[2] * 60 + components[3];
+      if (!Number.isSafeInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 3153600000) throw new Error("Duration must be between 1 second and 36,500 days.");
+      await api(`/api/admin/free-plugs/${editingFreePlug.id}`, { method: "PUT", body: JSON.stringify({ name: editPlugName, serverId: editPlugServerIds[0] ?? editPlugServerId, serverIds: editPlugServerIds, durationSeconds, dataLimitBytes: amountToBytes(editPlugDataGb, editPlugDataUnit), active: Boolean(editingFreePlug.active), note: editPlugNote, speedTier: editPlugSpeedTier }) });
       const savedName = editPlugName;
       setEditingFreePlug(null);
       try {
@@ -742,7 +819,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   async function setFreePlugActive(plug: FreePlug, active: boolean) {
     setBusy(true); setError(""); setSuccess("");
     try {
-      await api(`/api/admin/free-plugs/${plug.id}`, { method: "PUT", body: JSON.stringify({ name: plug.name, serverId: plug.serverId, days: plug.days, dataLimitGb: plug.dataLimitGb, serverIds: plug.servers?.map((server) => server.serverId) ?? [plug.serverId], active, note: plug.note ?? "", speedTier: plug.speedTier ?? "FAST" }) });
+      await api(`/api/admin/free-plugs/${plug.id}`, { method: "PUT", body: JSON.stringify({ name: plug.name, serverId: plug.serverId, durationSeconds: plug.durationSeconds ?? plug.days * 86400, dataLimitGb: plug.dataLimitGb, serverIds: plug.servers?.map((server) => server.serverId) ?? [plug.serverId], active, note: plug.note ?? "", speedTier: plug.speedTier ?? "FAST" }) });
       setSuccess(active ? `${plug.name} unlocked and available to installs after refresh.` : `${plug.name} locked; it will no longer be offered after installs refresh.`); await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not update TWEAKS status."); }
     finally { setBusy(false); }
@@ -867,7 +944,22 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     } finally { setBusy(false); }
   }
 
+  async function createSuperAdmin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = superAdminName.trim(), username = superAdminUsername.trim(), password = superAdminPassword;
+    if (!name || !username || password.length < 12) { setError("Enter a display name and username, and a password of at least 12 characters."); return; }
+    setBusy(true); setError(""); setSuccess("");
+    try {
+      await api("/api/admin/team", { method: "POST", body: JSON.stringify({ role: "super_admin", name, username, password }) });
+      setSuperAdminName(""); setSuperAdminUsername(""); setSuperAdminPassword("");
+      setSuccess(`Super Admin account created for ${username}. They can sign in on the Website or native Panel with this username and password.`);
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not create Super Admin account."); }
+    finally { setBusy(false); }
+  }
+
   async function rotateAdminCode(account: PanelAccount) {
+    if (account.role !== "admin") return;
     if (!await openPanelConfirm("Rotate Admin access code", `Generate a new access code for ${account.username}? The old code will stop working and their active sessions will be signed out.`, "Rotate code")) return;
     setBusy(true); setError(""); setSuccess("");
     try {
@@ -891,24 +983,47 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     }
   }
 
-  async function revokeAdmin(account: PanelAccount) {
-    if (!await openPanelConfirm("Revoke Admin access", `Revoke Admin access for ${account.username}?`, "Revoke access")) return;
+  async function copyCustomerDeviceId(customer: Customer) {
+    if (!customer.deviceId) { setError("This customer has no linked Device ID to copy."); return; }
+    setError("");
+    try {
+      await navigator.clipboard.writeText(customer.deviceId);
+      setSuccess(`Device ID copied for ${customer.name}.`);
+    } catch {
+      setError("Clipboard access is unavailable. Check browser permissions and try again.");
+    }
+  }
+
+  async function setAdminAccess(account: PanelAccount, active: boolean) {
+    const roleName = account.role === "super_admin" ? "Super Admin" : "Admin";
+    if (!await openPanelConfirm(active ? "Enable account access" : "Disable account access", `${active ? "Enable" : "Disable"} ${roleName} access for ${account.username}? ${active && account.role === "admin" ? "A fresh one-time access code will be generated; the Admin must sign in again." : "Their current sessions will be cleared when access is disabled."}`, active ? "Enable access" : "Disable access")) return;
     setBusy(true); setError(""); setSuccess("");
     try {
-      await api(`/api/admin/team/${account.userId}/revoke`, { method: "POST", body: JSON.stringify({}) });
-      setSuccess(`Admin access revoked for ${account.username}.`);
+      const result = await api<{ accessCode?: string }>(`/api/admin/team/${account.userId}/access`, { method: "POST", body: JSON.stringify({ active }) });
+      setGeneratedAccessCode(result.accessCode ?? "");
+      setGeneratedAccessName(result.accessCode ? account.username : "");
+      setSuccess(`${roleName} access ${active ? "enabled" : "disabled"} for ${account.username}.${result.accessCode ? " Copy the new one-time access code below." : ""}`);
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not revoke Admin access.");
+      setError(cause instanceof Error ? cause.message : "Could not update Admin access.");
     } finally { setBusy(false); }
   }
 
+
+  function beginAdminServerAccess(account: PanelAccount) { setServerAccessAdmin(account); setAdminServerSelection(account.serverIds ?? []); setError(""); setSuccess(""); }
+  async function saveAdminServerAccess(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!serverAccessAdmin) return; setBusy(true); setError(""); setSuccess("");
+    try { await api(`/api/admin/team/${serverAccessAdmin.userId}/servers`, { method: "POST", body: JSON.stringify({ serverIds: adminServerSelection }) }); setSuccess(`Server access saved for ${serverAccessAdmin.username}.`); setServerAccessAdmin(null); await load(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Could not update server access."); } finally { setBusy(false); }
+  }
+
   async function deleteAdmin(account: PanelAccount) {
-    if (!await openPanelConfirm("Delete revoked Admin", `Delete the sign-in account for ${account.username}? This cannot be undone. Customer records and audit history will be retained.`, "Delete Admin")) return;
+    const superAdmin = account.role === "super_admin";
+    if (!await openPanelConfirm(superAdmin ? "Delete Super Admin account" : "Delete revoked account", `Delete the sign-in account for ${account.username}? This cannot be undone. ${superAdmin ? "Their sessions will be revoked immediately; workspace/customer records and audit history will be retained." : "Customer records and audit history will be retained."}`, "Delete account")) return;
     setBusy(true); setError(""); setSuccess("");
     try {
       await api(`/api/admin/team/${account.userId}`, { method: "DELETE" });
-      setSuccess(`Admin account deleted for ${account.username}. Customer records and audit history were retained.`);
+      setSuccess(`${superAdmin ? "Super Admin sign-in" : "Account"} deleted for ${account.username}. Customer records and audit history were retained.`);
       await load();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not delete Admin account.");
@@ -926,9 +1041,9 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
   const customerActivitySpeed = sumRatesWithPrefix(activityRates, activityReadyEntities, "device:");
   const plugActivitySpeed = sumRatesWithPrefix(activityRates, activityReadyEntities, "plug:");
   const totalActivitySpeed = {
-    downloadBytesPerSecond: customerActivitySpeed.downloadBytesPerSecond + (isOwner ? plugActivitySpeed.downloadBytesPerSecond : 0),
-    uploadBytesPerSecond: customerActivitySpeed.uploadBytesPerSecond + (isOwner ? plugActivitySpeed.uploadBytesPerSecond : 0),
-    ready: customerActivitySpeed.ready || (isOwner && plugActivitySpeed.ready),
+    downloadBytesPerSecond: customerActivitySpeed.downloadBytesPerSecond + (canManageResources ? plugActivitySpeed.downloadBytesPerSecond : 0),
+    uploadBytesPerSecond: customerActivitySpeed.uploadBytesPerSecond + (canManageResources ? plugActivitySpeed.uploadBytesPerSecond : 0),
+    ready: customerActivitySpeed.ready || (canManageResources && plugActivitySpeed.ready),
   };
 
   const heading = section === "overview" ? "Overview" : section === "activity" ? "Activity" : section === "customers" ? "Customers" : section === "servers" ? "Server catalogue" : section === "manager" ? "MANAGER" : "Admin accounts";
@@ -941,13 +1056,13 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
     : section === "manager"
       ? "Set global daily, weekly and monthly usage caps for customer accounts and shared TWEAKS."
     : section === "servers"
-      ? "Only the Owner can add or change the server catalogue. Admins can choose active entries for customers."
-      : "Only the Owner can create or revoke Admin access-code accounts.";
+      ? "Only Owners and Super Admins can add or change their server catalogue. Admins can choose active entries for customers."
+      : "Owners create Admin and Super Admin accounts; Super Admins create child Admin accounts.";
 
   return <div className="management-page">
     <section className="page-heading management-heading">
-      <div><div className="eyebrow">{isOwner ? "OWNER CONTROL" : "ADMIN WORKSPACE"}</div><h1>{heading}</h1><p>{description}</p>{section === "customers" && isOwner && selectedAdmin && <p className="workspace-context-caption">Managing the private customer workspace for {selectedAdmin.username}.</p>}</div>
-      <span className={`role-chip ${isOwner ? "owner" : "admin"}`}>{isOwner ? "OWNER" : "ADMIN"}</span>
+      <div><div className="eyebrow">{isOwner ? "OWNER CONTROL" : isSuperAdmin ? "SUPER ADMIN WORKSPACE" : "ADMIN WORKSPACE"}</div><h1>{heading}</h1><p>{description}</p>{section === "customers" && isOwner && selectedAdmin && <p className="workspace-context-caption">Managing the private customer workspace for {selectedAdmin.username}.</p>}</div>
+      <span className={`role-chip ${isOwner ? "owner" : "admin"}`}>{isOwner ? "OWNER" : isSuperAdmin ? "SUPER ADMIN" : "ADMIN"}</span>
     </section>
     {error && <div className="alert alert-error management-alert" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
     {success && <div className="management-success" role="status">{success}<button onClick={() => setSuccess("")} aria-label="Dismiss message">×</button></div>}
@@ -980,17 +1095,17 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
         {customers.length === 0 && servers.length === 0 && <div className="overview-note"><strong>Your workspace is ready to configure</strong><span>No customer assignments or servers are configured yet. Use the workspace links above to get started.</span></div>}
       </section>}
       {section === "activity" && <section className="activity-dashboard" aria-label="Workspace Activity">
-        <div className="overview-page-actions"><p>Refreshing every {activityData?.refreshIntervalSeconds ?? 5} seconds. Speeds are calculated from cumulative usage-counter changes.</p><button type="button" className="refresh-button" onClick={() => void load()} aria-label="Refresh Activity data"><span>↻</span>Refresh Activity</button></div>
+        <div className="overview-page-actions"><p>{activityError ? `Refresh delayed: ${activityError}. Showing the last successful snapshot.` : `Refreshing every ${activityData?.refreshIntervalSeconds ?? 3} seconds.`} Speeds are calculated from reported counter changes.</p><button type="button" className="refresh-button" onClick={() => void load()} aria-label="Refresh Activity data"><span>↻</span>Refresh Activity</button></div>
         <div className="overview-stats activity-stats">
           <article className="overview-stat"><span className="overview-stat-icon green">◉</span><div><span>Online customer devices</span><strong>{activityData?.customerUsageAvailable ? onlineActivityDevices.size.toLocaleString() : "—"}</strong><small>{activityData ? `${activityData.devices.length.toLocaleString()} assigned in this workspace` : "Waiting for reports"}</small></div></article>
           <article className="overview-stat"><span className="overview-stat-icon blue">♙</span><div><span>All customer devices</span><strong>{activityData ? activityData.devices.length.toLocaleString() : "—"}</strong><small>Assigned in your customer workspace</small></div></article>
           <article className="overview-stat"><span className="overview-stat-icon blue">↓</span><div><span>Observed download rate</span><strong>{!activityData?.customerUsageAvailable ? "Unavailable" : totalActivitySpeed.ready ? formatActivityRate(totalActivitySpeed.downloadBytesPerSecond) : activityData.sessions.length ? "Measuring…" : "No recent reports"}</strong><small>Counter delta per second</small></div></article>
           <article className="overview-stat"><span className="overview-stat-icon amber">↑</span><div><span>Observed upload rate</span><strong>{!activityData?.customerUsageAvailable ? "Unavailable" : totalActivitySpeed.ready ? formatActivityRate(totalActivitySpeed.uploadBytesPerSecond) : activityData.sessions.length ? "Measuring…" : "No recent reports"}</strong><small>Counter delta per second</small></div></article>
-          {isOwner && <article className="overview-stat"><span className="overview-stat-icon green">⌁</span><div><span>Anonymous TWEAKS sessions</span><strong>{activityData?.freePlugUsageAvailable ? activityData.freePlugSessions.length.toLocaleString() : activityData?.freePlugUsageAvailable === false ? "—" : "—"}</strong><small>Sessions, not identifiable devices</small></div></article>}
+          {canManageResources && <article className="overview-stat"><span className="overview-stat-icon green">⌁</span><div><span>Anonymous TWEAKS sessions</span><strong>{activityData?.freePlugUsageAvailable ? activityData.freePlugSessions.length.toLocaleString() : activityData?.freePlugUsageAvailable === false ? "—" : "—"}</strong><small>Sessions, not identifiable devices</small></div></article>}
         </div>
         {activityData && !activityData.customerUsageAvailable && <div className="overview-note activity-note"><strong>Customer usage reporting is unavailable</strong><span>The assigned Device ID roster is still shown, but online status and live rates cannot be determined because the customer usage-session table is unavailable. No migration was run.</span></div>}
         <section className="content-card overview-report-card" aria-labelledby="activity-devices-heading">
-          <div className="card-header overview-report-header"><div><div className="overview-section-label">CUSTOMER DEVICES</div><h2 id="activity-devices-heading">All devices in this workspace</h2><p>Online means an approved device with an eligible customer/server assignment and a usage report updated within the last {Math.round((activityData?.reportingWindowSeconds ?? 120) / 60)} minutes. It is not direct tunnel verification.</p></div><div className="overview-refresh"><span>{activityData ? `Updated ${new Date(activityData.refreshedAt).toLocaleString()}` : "Waiting for Activity data…"}</span></div></div>
+          <div className="card-header overview-report-header"><div><div className="overview-section-label">CUSTOMER DEVICE ASSIGNMENTS</div><h2 id="activity-devices-heading">Assigned devices and registration</h2><p>“Recent report” means an approved assigned device sent a usage report within the last {reportWindowLabel(activityData?.reportingWindowSeconds ?? 30)}; it does not verify a live VPN tunnel.</p></div><div className="overview-refresh"><span>{activityData ? `API snapshot ${reportAgeLabel(activityData.refreshedAt)}${activityError ? " · stale" : ""}` : "Waiting for Activity data…"}</span></div></div>
           <div className="table-wrap"><table className="management-table activity-device-table"><thead><tr><th>CUSTOMER / DEVICE</th><th>SERVER</th><th>STATUS</th><th>DOWNLOAD</th><th>UPLOAD</th><th>LAST USAGE REPORT / APP CHECK-IN</th></tr></thead><tbody>
             {activityData?.devices.map((device) => {
               const report = latestActivityByDevice.get(device.deviceId);
@@ -998,7 +1113,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
               const statusLabel = device.status === "not_registered" ? "Not registered" : device.status !== "approved"
                 ? device.status[0].toUpperCase() + device.status.slice(1)
                 : !activityData.customerUsageAvailable ? "Unknown"
-                  : online ? "Online" : "Offline";
+                : online ? "Recent report" : "No recent report";
               const statusClass = online ? "approved" : device.status === "pending" || device.status === "not_registered" ? "pending" : device.status === "rejected" ? "rejected" : "revoked";
               const rate = activityRates[`device:${device.deviceId}`];
               const rateReady = activityReadyEntities.has(`device:${device.deviceId}`);
@@ -1008,13 +1123,13 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
                 <td><span className={`status-badge ${statusClass}`}><i />{statusLabel}</span></td>
                 <td>{rateReady && rate ? formatActivityRate(rate.downloadBytesPerSecond) : report ? formatUsage(report.downloadBytes) : "—"}<span className="table-subtext">{rateReady && rate ? "Measured rate" : report ? "Recent session total" : "No recent report"}</span></td>
                 <td>{rateReady && rate ? formatActivityRate(rate.uploadBytesPerSecond) : report ? formatUsage(report.uploadBytes) : "—"}<span className="table-subtext">{rateReady && rate ? "Measured rate" : report ? "Recent session total" : "No recent report"}</span></td>
-                <td>{report ? new Date(report.updatedAt).toLocaleString() : activityData.customerUsageAvailable ? "No recent usage report" : "Unavailable"}<span className="table-subtext">App check-in: {device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : "Never"}</span></td>
+                <td>{report ? new Date(report.updatedAt).toLocaleString() : activityData.customerUsageAvailable ? "No recent usage report" : "Unavailable"}<span className="table-subtext">{report ? `Usage report ${reportAgeLabel(report.updatedAt)} · ` : ""}App check-in: {device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : "Never"}</span></td>
               </tr>;
             })}
           </tbody></table>{activityData?.devices.length === 0 && <div className="empty-state"><strong>No customer-assigned Device IDs</strong><span>Device IDs linked to customer assignments in this workspace will appear here.</span></div>}{!activityData && <div className="empty-state"><strong>Loading Activity reports</strong></div>}</div>
-          <div className="overview-report-footnote">Assigned Device IDs remain visible before app registration. A device is counted online only after approval and a recent usage report. Until a second counter snapshot is available, the table shows the real recent session total instead of inventing a speed.</div>
+          <div className="overview-report-footnote">Assigned Device IDs remain visible before app registration. Online status requires approval and a report inside the {reportWindowLabel(activityData?.reportingWindowSeconds ?? 30)} freshness window. Until a second counter snapshot is available, the table shows the real recent session total instead of inventing a speed.</div>
         </section>
-        {isOwner && <section className="content-card overview-report-card" aria-labelledby="activity-free-plugs-heading">
+        {canManageResources && <section className="content-card overview-report-card" aria-labelledby="activity-free-plugs-heading">
           <div className="card-header overview-report-header"><div><div className="overview-section-label">OWNER-ONLY · ANONYMOUS</div><h2 id="activity-free-plugs-heading">TWEAKS usage sessions</h2><p>These reports identify a shared plug and anonymous session only; they cannot be counted as distinct devices.</p></div></div>
           {activityData?.freePlugUsageAvailable === false && <div className="overview-note activity-note"><strong>TWEAKS usage reporting is unavailable</strong><span>The anonymous usage-session table is missing. No migration was run.</span></div>}
           <div className="table-wrap"><table className="management-table activity-plug-table"><thead><tr><th>SHARED PLUG</th><th>SERVER</th><th>RECENT SESSIONS</th><th>AGGREGATE DOWNLOAD</th><th>AGGREGATE UPLOAD</th><th>LAST USAGE REPORT</th></tr></thead><tbody>
@@ -1023,7 +1138,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
               const rateReady = activityReadyEntities.has(`plug:${plug.freePlugId}`);
               return <tr key={plug.freePlugId}><td><strong>{plug.plugName}</strong><span className="table-subtext">Anonymous sessions</span></td><td>{plug.serverName}</td><td>{plug.sessionCount.toLocaleString()}</td><td>{rateReady && rate ? formatActivityRate(rate.downloadBytesPerSecond) : "—"}</td><td>{rateReady && rate ? formatActivityRate(rate.uploadBytesPerSecond) : "—"}</td><td>{new Date(plug.updatedAt).toLocaleString()}</td></tr>;
             })}
-          </tbody></table>{activityData && activityData.freePlugUsageAvailable && freePlugActivitySummaries.length === 0 && <div className="empty-state"><strong>No recent TWEAKS reports</strong><span>No anonymous session counters updated in the last 2 minutes.</span></div>}</div>
+          </tbody></table>{activityData && activityData.freePlugUsageAvailable && freePlugActivitySummaries.length === 0 && <div className="empty-state"><strong>No recent TWEAKS reports</strong><span>No anonymous session counters updated in the last {reportWindowLabel(activityData.reportingWindowSeconds)}.</span></div>}</div>
           <div className="overview-report-footnote">TWEAKS rates are aggregated per shared plug from recent anonymous session counters; they are not per-device speeds.</div>
         </section>}
       </section>}
@@ -1036,7 +1151,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
           </form>
           <div className="table-wrap"><table className="management-table"><thead><tr><th>BANNED DEVICE ID</th><th>REASON</th><th>BANNED AT</th><th>ACTION</th></tr></thead><tbody>{deviceBans.map((ban) => <tr key={ban.deviceId}><td>{ban.deviceId}</td><td>{ban.reason || "—"}</td><td>{new Date(ban.bannedAt).toLocaleString()}</td><td><button className="approve-button" disabled={busy} onClick={() => { setBusy(true); void api(`/api/admin/device-bans/${encodeURIComponent(ban.deviceId)}`, { method: "DELETE" }).then(async () => { setSuccess("Device ID unbanned."); const result = await api<{ bans: typeof deviceBans }>("/api/admin/device-bans"); setDeviceBans(result.bans); }).catch((cause) => setError(cause instanceof Error ? cause.message : "Could not unban Device ID.")).finally(() => setBusy(false)); }}>Unban</button></td></tr>)}</tbody></table>{deviceBans.length === 0 && <div className="empty-state"><strong>No banned Device IDs</strong></div>}</div>
         </section>}
-        {isOwner && <div className="workspace-context">{selectedAdmin ? <><span>Managing customers for <strong>{selectedAdmin.username}</strong></span><button type="button" className="refresh-button" onClick={() => setSelectedAdmin(null)}>Return to my customers</button></> : <span>Customer workspace: <strong>your own customers</strong>. Select an Admin account below to manage their separate workspace.</span>}</div>}
+        {(isOwner || isSuperAdmin) && <div className="workspace-context">{selectedAdmin ? <><span>Managing customers for <strong>{selectedAdmin.username}</strong></span><button type="button" className="refresh-button" onClick={() => setSelectedAdmin(null)}>Return to my customers</button></> : <span>Customer workspace: <strong>your own customers</strong>. Select an Admin account below to manage their separate workspace.</span>}</div>}
         <section className="content-card management-card creation-card customer-creation-card">
           <div className="card-header"><div><h2>{selectedAdmin ? `Create customer access for ${selectedAdmin.username}` : "Create customer access"}</h2><p>Paste the Device ID shown in Nexus Lite Settings, grant one or more active servers, and choose the initial server.</p></div></div>
           <form className="management-form customer-form" onSubmit={(event) => void createCustomer(event)}>
@@ -1045,7 +1160,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
             <p className="inline-note wide-field">Treat this ID as private: it authorizes access to this customer's assigned VPN config.</p>
             <fieldset className="server-access-field wide-field"><legend>Servers assigned to this customer</legend><div className="server-access-options">{availableServers.map((server) => <label className="server-access-option" key={server.id}><input type="checkbox" checked={customerServerIds.includes(server.id)} onChange={(event) => toggleCreateServer(server.id, event.target.checked)} /><span><strong>{server.name}</strong><small>{protocolLabel(server.protocol)} · {server.speedTier === "SLOW" ? "SLOW 🦥" : "FAST ⚡"}</small></span></label>)}</div></fieldset>
             <label className="wide-field">Initial server<select required value={serverId} onChange={(event) => setServerId(event.target.value)}><option value="">Select from assigned servers</option>{availableServers.filter((server) => customerServerIds.includes(server.id)).map((server) => <option key={server.id} value={server.id}>{server.name} · {protocolLabel(server.protocol)} · {server.speedTier === "SLOW" ? "SLOW 🦥" : "FAST ⚡"}</option>)}</select></label>
-            <label>Duration (days)<input required type="number" min="1" max="36500" step="1" value={customerDurationDays} onChange={(event) => setCustomerDurationDays(event.target.value)} /></label>
+            <label>Days<input required type="number" min="0" max="36500" step="1" value={customerDurationDays} onChange={(event) => setCustomerDurationDays(event.target.value)} /></label><label>Hours<input required type="number" min="0" max="23" step="1" value={customerDurationHours} onChange={(event) => setCustomerDurationHours(event.target.value)} /></label><label>Minutes<input required type="number" min="0" max="59" step="1" value={customerDurationMinutes} onChange={(event) => setCustomerDurationMinutes(event.target.value)} /></label><label>Seconds<input required type="number" min="0" max="59" step="1" value={customerDurationSeconds} onChange={(event) => setCustomerDurationSeconds(event.target.value)} /></label>
             <label>Data limit<input required type="number" min="0.000001" step="0.000001" value={dataLimitGb} onChange={(event) => setDataLimitGb(event.target.value)} /></label><label>Unit<select value={customerDataUnit} onChange={(event) => setCustomerDataUnit(event.target.value as "KB" | "MB" | "GB" | "TB")}><option>KB</option><option>MB</option><option>GB</option><option>TB</option></select></label>
             <label className="wide-field">Note shown in Nexus Lite<textarea rows={3} maxLength={1000} value={customerNote} onChange={(event) => setCustomerNote(event.target.value)} placeholder="Optional message shown beneath the assigned server" /></label>
             <button className="primary-button management-submit" type="submit" disabled={busy || availableServers.length === 0 || customerServerIds.length === 0 || !customerServerIds.includes(serverId)}>{busy ? "Saving…" : "Create customer"}</button>
@@ -1055,38 +1170,39 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
         </section>
         <section className="content-card management-card">
           <div className="card-header"><div><h2>Customer assignments</h2><p>Customers can choose any server granted to their Device ID; configurations stay locked.</p></div><div className="management-card-actions"><button className="approve-button" disabled={busy} onClick={() => { setBroadcastDialogOpen(true); setBroadcastMessage(""); setBroadcastAudience("customers"); setError(""); setSuccess(""); }}>Message customers</button><button className="refresh-button" onClick={() => void load()}><span>↻</span> Refresh</button></div></div>
+          <div className="toolbar"><label className="search-box"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search customers by name or Device ID" placeholder="Search name or Device ID" value={customerSearch} onChange={(event) => setCustomerSearch(event.target.value)} /></label><span className="table-search-hint">Searches this workspace by customer name or Device ID</span></div>
           <div className="table-wrap"><table className="management-table"><thead><tr><th>CUSTOMER / DEVICE</th><th>DEFAULT / ASSIGNED SERVERS</th><th>EXPIRES</th><th>DATA LIMIT</th><th>THIS WEEK · DOWN / UP</th><th>LAST SEEN</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>
             {customers.map((customer) => <tr key={customer.id}>
-              <td><strong>{customer.name}</strong><span className="table-subtext">{customer.deviceLinked ? "Nexus Lite Device ID linked" : "No Device ID linked"}</span>{customer.note && <span className="table-subtext">Note: {customer.note}</span>}</td>
+              <td><strong>{customer.name}</strong><span className="table-subtext">{customer.deviceLinked ? "Nexus Lite Device ID linked" : "No Device ID linked"}</span>{customer.deviceId && <button type="button" className="copy-device-id" title="Copy Device ID" aria-label={`Copy Device ID for ${customer.name}`} onClick={() => void copyCustomerDeviceId(customer)}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg></button>}{customer.note && <span className="table-subtext">Note: {customer.note}</span>}</td>
               <td><strong>{customer.serverName}</strong><span className="table-subtext">{protocolLabel(customer.serverProtocol)}{!customer.serverActive ? " · disabled" : ""}</span><span className="table-subtext">{customer.serverIds?.length ?? 1} assigned server{(customer.serverIds?.length ?? 1) === 1 ? "" : "s"}</span></td>
               <td>{formatDate(customer.expiresAt)}</td>
               <td>{formatLimit(customer.dataLimitBytes)}<span className="table-subtext">cumulative data cap</span></td>
-              <td>{formatUsage(customer.downloadBytes)} / {formatUsage(customer.uploadBytes)}<span className="table-subtext">weekly download / upload · resets Monday</span><span className="table-subtext">cumulative reported: {formatUsage(String(usageBytes(customer)))}</span></td>
+              <td><span className="table-subtext">Today · ↓ {formatUsage(customer.todayDownloadBytes ?? "0")} / ↑ {formatUsage(customer.todayUploadBytes ?? "0")}</span><span className="table-subtext">Last 7 days · ↓ {formatUsage(customer.rollingSevenDaysDownloadBytes ?? "0")} / ↑ {formatUsage(customer.rollingSevenDaysUploadBytes ?? "0")}</span><span className="table-subtext">This week · ↓ {formatUsage(customer.downloadBytes)} / ↑ {formatUsage(customer.uploadBytes)} · resets Monday</span><span className="table-subtext">Cumulative · {formatUsage(String(usageBytes(customer)))}</span></td>
               <td>{formatLastSeen(customer.lastSeenAt).status}<span className="table-subtext">{formatLastSeen(customer.lastSeenAt).detail}</span></td>
               <td><span className={`status-badge ${customer.status === "active" && customer.serverActive ? "approved" : customer.status === "expired" ? "revoked" : "pending"}`}><i />{customer.status === "active" && !customer.serverActive ? "Server disabled" : customer.status[0].toUpperCase() + customer.status.slice(1)}</span></td>
               <td className="management-actions"><button className="approve-button" disabled={busy} onClick={() => beginCustomerEdit(customer)}>Edit</button> <button className="approve-button" disabled={busy} onClick={() => beginAllowanceAdjustment({ kind: "customer", item: customer })}>Adjust</button> <button className="approve-button" disabled={busy} onClick={() => { setMessageCustomer(customer); setCustomerMessage(""); setError(""); setSuccess(""); }}>Message</button> <button className={customer.active ? "revoke-button" : "approve-button"} disabled={busy} onClick={() => void setCustomerActive(customer, !customer.active)}>{customer.active ? "Lock" : "Unlock"}</button> <button className="revoke-button" disabled={busy} onClick={() => void deleteCustomer(customer)}>Delete</button></td>
             </tr>)}
-          </tbody></table>{customers.length === 0 && <div className="empty-state"><strong>No customers yet</strong><span>Paste a Nexus Lite Device ID and choose one or more active servers.</span></div>}</div>
+          </tbody></table>{customers.length === 0 && <div className="empty-state"><strong>{customerSearch.trim() ? "No matching customers" : "No customers yet"}</strong><span>{customerSearch.trim() ? "Try a different name or Device ID." : "Paste a Nexus Lite Device ID and choose one or more active servers."}</span></div>}</div>
           <div className="table-footer"><span><strong>{customers.length}</strong> customer{customers.length === 1 ? "" : "s"}</span><span>Expired customers and disabled servers cannot authorize VPN access.</span></div>
         </section>
       </>}
 
       {section === "servers" && <>
-        {isOwner && <section className="content-card management-card creation-card tweaks-creation-card">
+        {canManageResources && <section className="content-card management-card creation-card tweaks-creation-card">
           <div className="card-header"><div><h2>Create shared TWEAKS</h2><p>Publish an enabled server to unassigned Nexus Lite installs. The data cap is shared across every user and device; the app shows aggregate usage only.</p></div></div>
           <form className="management-form server-form" onSubmit={(event) => void createFreePlug(event)}>
             <label>Plug name<input required maxLength={120} value={plugName} onChange={(event) => setPlugName(event.target.value)} placeholder="e.g. MTNXTEL" /></label>
             <fieldset className="server-access-field wide-field"><legend>Servers · chosen order is picker order</legend><div className="server-access-options">{freePlugServers.map((server) => <label className="server-access-option" key={server.id}><input type="checkbox" checked={plugServerIds.includes(server.id)} onChange={(event) => setPlugServerIds((current) => event.target.checked ? [...current, server.id] : current.filter((id) => id !== server.id))} /><span><strong>{server.name}</strong><small>{protocolLabel(server.protocol)}</small></span></label>)}</div></fieldset>
-            <label>Days (template metadata)<input required type="number" min="1" max="36500" value={plugDays} onChange={(event) => setPlugDays(event.target.value)} /></label>
+            <label>Days<input required type="number" min="0" max="36500" value={plugDays} onChange={(event) => setPlugDays(event.target.value)} /></label><label>Hours<input required type="number" min="0" max="23" value={plugHours} onChange={(event) => setPlugHours(event.target.value)} /></label><label>Minutes<input required type="number" min="0" max="59" value={plugMinutes} onChange={(event) => setPlugMinutes(event.target.value)} /></label><label>Seconds<input required type="number" min="0" max="59" value={plugSeconds} onChange={(event) => setPlugSeconds(event.target.value)} /></label>
             <label>Data limit<input required type="number" min="0.000001" step="0.000001" value={plugDataGb} onChange={(event) => setPlugDataGb(event.target.value)} /></label><label>Unit<select value={plugDataUnit} onChange={(event) => setPlugDataUnit(event.target.value as "KB" | "MB" | "GB" | "TB")}><option>KB</option><option>MB</option><option>GB</option><option>TB</option></select></label>
             <label>Speed label<select value={plugSpeedTier} onChange={(event) => setPlugSpeedTier(event.target.value as "FAST" | "SLOW")}><option value="FAST">FAST ⚡</option><option value="SLOW">SLOW 🦥</option></select></label>
             <label className="wide-field">Note shown in Nexus Lite<textarea rows={3} maxLength={1000} value={plugNote} onChange={(event) => setPlugNote(event.target.value)} placeholder="Optional message shown beneath the shared plug configuration" /></label>
             <button className="primary-button management-submit" type="submit" disabled={busy || !freePlugServers.length || !plugServerIds.length}>{busy ? "Saving…" : "Create TWEAKS"}</button>
           </form>
           <div className="inline-note">TWEAKS data limits are cumulative and shared across devices. When aggregate reported usage reaches the cap, new configurations are withheld and active Nexus Lite sessions disconnect on their next usage report. Usage is client-reported rather than independently metered at the gateway.</div>
-          <div className="table-wrap"><table className="management-table"><thead><tr><th>PLUG</th><th>SERVER</th><th>CONFIGURED DAYS / DATA LIMIT</th><th>USED THIS WEEK</th><th>CUMULATIVE USED</th><th>DATA REMAINING</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>{freePlugs.map((plug) => <tr key={plug.id}><td><strong>{plug.name}</strong>{plug.note && <span className="table-subtext">Note: {plug.note}</span>}</td><td>{(plug.servers?.length ? plug.servers.map((server) => `${server.serverName} · ${protocolLabel(server.protocol)}`).join(" / ") : `${plug.serverName} · ${protocolLabel(plug.protocol)}`)}</td><td>{plug.days} days / {plug.dataLimitGb} GB<span className="table-subtext">shared cumulative cap</span></td><td>{plug.usageAvailable === false ? "Unavailable" : formatUsage(plug.weeklyUsedBytes)}<span className="table-subtext">{plug.usageAvailable === false ? "usage database migration required" : "this week · resets Monday"}</span></td><td>{plug.usageAvailable === false ? "Unavailable" : formatUsage(plug.usedBytes)}<span className="table-subtext">public total across all devices</span></td><td>{plug.usageAvailable === false ? "Unavailable" : formatUsage(plug.remainingBytes)}<span className="table-subtext">shared cap; enforcement follows reported usage</span></td><td>{plug.plugExpired ? "PLUG EXPIRED" : plug.active && plug.serverActive ? "Active" : plug.active ? "Server unavailable" : "Locked"}</td><td className="management-actions"><button className="approve-button" disabled={busy} onClick={() => beginAllowanceAdjustment({ kind: "tweak", item: plug })}>Adjust</button> {isOwner && <><button className="approve-button" disabled={busy} onClick={() => beginFreePlugEdit(plug)}>Edit</button> <button className={plug.active ? "revoke-button" : "approve-button"} disabled={busy} onClick={() => void setFreePlugActive(plug, !plug.active)}>{plug.active ? "Lock" : "Unlock"}</button> <button className="revoke-button" disabled={busy} onClick={() => void deleteFreePlug(plug)}>Revoke / Delete</button></>}</td></tr>)}</tbody></table>{freePlugs.length === 0 && <div className="empty-state"><strong>No TWEAKS templates</strong></div>}</div>
+          <div className="table-wrap"><table className="management-table"><thead><tr><th>PLUG</th><th>SERVER</th><th>CONFIGURED DAYS / DATA LIMIT</th><th>USAGE REPORT · TODAY / 7 DAYS / WEEK</th><th>CUMULATIVE USED</th><th>DATA REMAINING</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>{freePlugs.map((plug) => <tr key={plug.id}><td><strong>{plug.name}</strong>{plug.note && <span className="table-subtext">Note: {plug.note}</span>}</td><td>{(plug.servers?.length ? plug.servers.map((server) => `${server.serverName} · ${protocolLabel(server.protocol)}`).join(" / ") : `${plug.serverName} · ${protocolLabel(plug.protocol)}`)}</td><td>{plug.days} days / {plug.dataLimitGb} GB<span className="table-subtext">shared cumulative cap</span></td><td>{plug.usageAvailable === false ? "Unavailable" : <><span className="table-subtext">Today · {formatUsage(plug.todayUsedBytes ?? "0")}</span><span className="table-subtext">Last 7 days · {formatUsage(plug.rollingSevenDaysUsedBytes ?? "0")}</span><span className="table-subtext">This week · {formatUsage(plug.weeklyUsedBytes)} · resets Monday</span></>}<span className="table-subtext">{plug.usageAvailable === false ? "usage database migration required" : "shared usage across all devices"}</span></td><td>{plug.usageAvailable === false ? "Unavailable" : formatUsage(plug.usedBytes)}<span className="table-subtext">public total across all devices</span></td><td>{plug.usageAvailable === false ? "Unavailable" : formatUsage(plug.remainingBytes)}<span className="table-subtext">shared cap; enforcement follows reported usage</span></td><td>{plug.plugExpired ? "PLUG EXPIRED" : plug.active && plug.serverActive ? "Active" : plug.active ? "Server unavailable" : "Locked"}</td><td className="management-actions"><button className="approve-button" disabled={busy} onClick={() => beginAllowanceAdjustment({ kind: "tweak", item: plug })}>Adjust</button> {canManageResources && <><button className="approve-button" disabled={busy} onClick={() => beginFreePlugEdit(plug)}>Edit</button> <button className={plug.active ? "revoke-button" : "approve-button"} disabled={busy} onClick={() => void setFreePlugActive(plug, !plug.active)}>{plug.active ? "Lock" : "Unlock"}</button> <button className="revoke-button" disabled={busy} onClick={() => void deleteFreePlug(plug)}>Revoke / Delete</button></>}</td></tr>)}</tbody></table>{freePlugs.length === 0 && <div className="empty-state"><strong>No TWEAKS templates</strong></div>}</div>
         </section>}
-        {isOwner && <section className="content-card management-card">
+        {canManageResources && <section className="content-card management-card">
           <div className="card-header"><div><h2>{editingServer ? `Edit server: ${editingServer.name}` : "Add Owner server"}</h2><p>{editingServer ? `Update its ${protocolLabel(editingServer.protocol)} configuration and catalogue name. Existing customer and TWEAKS references stay attached.` : "Create the server labels that Admins and the Owner can assign to customers."}</p></div></div>
           <form className="management-form server-form" onSubmit={(event) => void createServer(event)}>
             <label>Server name<input required maxLength={120} value={serverName} onChange={(event) => setServerName(event.target.value)} placeholder="e.g. MTN PLUG" /></label>
@@ -1153,7 +1269,7 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
         <div className="manager-audit-note"><span className="manager-live-dot" />Changes are enforced by the API and recorded in the Owner audit log.{managerUpdatedAt ? <span> Last saved {new Date(managerUpdatedAt).toLocaleString()}.</span> : null}</div>
       </section>}
 
-      {section === "team" && isOwner && <>
+      {section === "team" && (isOwner || isSuperAdmin) && <>
         <section className="content-card management-card">
           <div className="card-header"><div><h2>Create Admin access</h2><p>Enter the Admin’s name, then generate a secure, random access code. Share it privately; it is shown only once.</p></div></div>
           <form className="management-form invite-form" onSubmit={(event) => void createAdmin(event)}>
@@ -1163,19 +1279,47 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
           </form>
           {generatedAccessCode && <div className="access-code-reveal" role="status"><div><span>NEW ADMIN ACCESS CODE · {generatedAccessName}</span><code>{generatedAccessCode}</code><small>Copy and share securely. This code will not be shown again after you leave this page.</small></div><button className="secondary-button" type="button" onClick={() => void copyAccessCode()}>Copy code</button></div>}
         </section>
+        {isOwner && <section className="content-card management-card">
+          <div className="card-header"><div><h2>Create Super Admin account</h2><p>Create a username/password account with its own servers, TWEAKS, and child Admin workspace. They sign in using username and password in either Panel.</p></div></div>
+          <form className="management-form invite-form" onSubmit={(event) => void createSuperAdmin(event)}>
+            <label>Display name<input required maxLength={120} value={superAdminName} onChange={(event) => setSuperAdminName(event.target.value)} autoComplete="name" /></label>
+            <label>Username<input required maxLength={120} autoComplete="username" autoCapitalize="none" value={superAdminUsername} onChange={(event) => setSuperAdminUsername(event.target.value)} /></label>
+            <label>Password<input required type="password" minLength={12} autoComplete="new-password" value={superAdminPassword} onChange={(event) => setSuperAdminPassword(event.target.value)} /></label>
+            <p className="inline-note">Password must be at least 12 characters. Usernames are unique regardless of letter case. The password is cleared after submission and never shown in the account list.</p>
+            <button className="primary-button management-submit" type="submit" disabled={busy || !superAdminName.trim() || !superAdminUsername.trim() || superAdminPassword.length < 12}>{busy ? "Creating…" : "Create Super Admin"}</button>
+          </form>
+        </section>}
         <section className="content-card management-card">
-          <div className="card-header"><div><h2>Owner and Admin accounts</h2><p>Revoke access to disable an Admin. Once revoked, delete the sign-in account while keeping customer and audit history.</p></div></div>
-          <div className="table-wrap"><table className="management-table"><thead><tr><th>ACCOUNT</th><th>ROLE</th><th>LOGIN METHOD</th><th>STATUS</th><th><span className="sr-only">Actions</span></th></tr></thead><tbody>
-            {accounts.map((account) => <tr key={account.userId}><td><strong>{account.role === "admin" ? <button type="button" className="account-workspace-link" onClick={() => { setSelectedAdmin(account); onNavigate("customers"); }}>{account.username} · Manage customers</button> : account.username}</strong></td><td><span className={`role-chip ${account.role}`}>{account.role.toUpperCase()}</span></td><td>{account.codeLogin ? "NEXUS access code" : "Username + password"}</td><td><span className={`status-badge ${account.credentialActive && account.accountActive ? "approved" : "revoked"}`}><i />{account.credentialActive && account.accountActive ? "Active" : "Revoked"}</span></td><td className="management-actions">{account.role === "admin" && account.credentialActive && account.accountActive && <><button className="approve-button" disabled={busy} onClick={() => void rotateAdminCode(account)}>Rotate code</button> <button className="revoke-button" disabled={busy} onClick={() => void revokeAdmin(account)}>Revoke</button></>}{account.role === "admin" && !account.credentialActive && !account.accountActive && <button className="revoke-button" disabled={busy} onClick={() => void deleteAdmin(account)}>Delete</button>}</td></tr>)}
+          <div className="card-header"><div><h2>{isOwner ? "Owner, Super Admin and Admin accounts" : "Child Admin accounts"}</h2><p>Disable and re-enable access without deleting records. Re-enabling an Admin generates a fresh one-time code; deleting a sign-in account remains a separate action.</p></div></div>
+          <div className="table-wrap"><table className="management-table"><thead><tr><th>ACCOUNT</th><th>ROLE</th><th>LOGIN METHOD</th><th>STATUS</th><th>SERVERS</th><th><span className="sr-only">Actions</span></th></tr></thead><tbody>
+            {accounts.map((account) => {
+              const active = account.credentialActive && account.accountActive;
+              const inconsistent = account.credentialActive !== account.accountActive;
+              return <tr key={account.userId}>
+                <td><strong>{account.role === "admin" && (isOwner || isSuperAdmin) ? <button type="button" className="account-workspace-link" onClick={() => { setSelectedAdmin(account); onNavigate("customers"); }}>{account.username} · Manage customers</button> : account.username}</strong></td>
+                <td><span className={`role-chip ${account.role}`}>{account.role.toUpperCase()}</span></td>
+                <td>{account.codeLogin ? "NEXUS access code" : "Username + password"}</td>
+                <td><span className={`status-badge ${active ? "approved" : inconsistent ? "pending" : "revoked"}`}><i />{active ? "Active" : inconsistent ? "Needs review" : "Disabled"}</span></td>
+                <td>{account.role === "admin" ? `${account.serverIds?.length ?? 0} assigned` : "—"}</td>
+                <td className="management-actions">
+                  {isOwner && account.role === "admin" && <button className="approve-button" disabled={busy} onClick={() => beginAdminServerAccess(account)}>Servers</button>}
+                  {account.role === "admin" && active && <button className="approve-button" disabled={busy} onClick={() => void rotateAdminCode(account)}>Rotate code</button>}
+                  {(account.role === "admin" || isOwner && account.role === "super_admin") && <button className={active ? "revoke-button" : "approve-button"} disabled={busy} onClick={() => void setAdminAccess(account, !active)}>{active ? "Disable access" : "Enable access"}</button>}
+                  {isOwner && account.role === "super_admin" && <button className="revoke-button" disabled={busy} onClick={() => void deleteAdmin(account)}>Delete</button>}
+                  {account.role === "admin" && !active && <button className="revoke-button" disabled={busy} onClick={() => void deleteAdmin(account)}>Delete</button>}
+                </td>
+              </tr>;
+            })}
           </tbody></table>{accounts.length === 0 && <div className="empty-state"><strong>No accounts found</strong><span>The Owner login is provisioned when the protected bootstrap secret is available.</span></div>}</div>
         </section>
       </>}
     </>}
+    {serverAccessAdmin && isOwner && <div className="customer-edit-overlay"><section className="customer-edit-dialog" role="dialog" aria-modal="true" aria-labelledby="admin-server-access-title"><div className="card-header"><div><h2 id="admin-server-access-title">Server access · {serverAccessAdmin.username}</h2><p>Only selected servers appear in this Admin’s catalogue and customer assignments. Clearing all selections disables server use for this Admin.</p></div><button type="button" className="refresh-button" onClick={() => setServerAccessAdmin(null)}>Close</button></div><form className="management-form customer-edit-form" onSubmit={(event) => void saveAdminServerAccess(event)}><fieldset className="server-access-field wide-field"><legend>Allowed servers</legend><div className="server-access-options">{servers.filter((server) => server.active).map((server) => <label className="server-access-option" key={server.id}><input type="checkbox" checked={adminServerSelection.includes(server.id)} onChange={(event) => setAdminServerSelection((current) => event.target.checked ? [...current, server.id] : current.filter((id) => id !== server.id))}/><span><strong>{server.name}</strong><small>{protocolLabel(server.protocol)}</small></span></label>)}</div></fieldset><div className="customer-edit-actions"><button type="button" className="secondary-button" onClick={() => setServerAccessAdmin(null)}>Cancel</button><button type="submit" className="primary-button" disabled={busy}>{busy ? "Saving…" : "Save server access"}</button></div></form></section></div>}
     {broadcastDialogOpen && <div className="customer-edit-overlay">
       <section className="customer-edit-dialog" role="dialog" aria-modal="true" aria-labelledby="broadcast-message-title">
         <div className="card-header"><div><h2 id="broadcast-message-title">Message users</h2><p>Choose the audience for this broadcast. Customer accounts must be active; TWEAKS messages are shown to apps using active shared TWEAKS. Anonymous TWEAKS user counts may not be known.</p></div><button type="button" className="refresh-button" onClick={() => setBroadcastDialogOpen(false)} aria-label="Close broadcast message dialog">Close</button></div>
         <form className="management-form customer-edit-form" onSubmit={(event) => void sendBroadcastMessage(event)}>
-          <label className="wide-field">Audience<select value={broadcastAudience} onChange={(event) => setBroadcastAudience(event.target.value as BroadcastAudience)}><option value="customers">Active customer accounts</option>{isOwner && <><option value="free_plugs">Apps using active shared TWEAKS</option><option value="all">Both customers and TWEAKS users</option></>}</select></label>
+          <label className="wide-field">Audience<select value={broadcastAudience} onChange={(event) => setBroadcastAudience(event.target.value as BroadcastAudience)}><option value="customers">Active customer accounts in this workspace</option>{isOwner && <><option value="free_plugs">Apps using active shared TWEAKS</option><option value="all">Customers and TWEAKS in this workspace</option><option value="all_users">All active customers across every workspace + TWEAKS</option></>}</select></label>
           <label className="wide-field">Message<textarea required autoFocus rows={5} maxLength={1000} value={broadcastMessage} onChange={(event) => setBroadcastMessage(event.target.value)} placeholder="Write a broadcast message" /></label>
           {error && <div className="alert alert-error wide-field" role="alert">{error}</div>}
           <div className="customer-edit-actions"><button type="button" className="secondary-button" onClick={() => setBroadcastDialogOpen(false)}>Cancel</button><button type="submit" className="primary-button management-submit" disabled={busy || !broadcastMessage.trim()}>{busy ? "Sending…" : "Send broadcast"}</button></div>
@@ -1223,11 +1367,14 @@ export default function Management({ role, section, onNavigate }: { role: Role; 
         <form className="management-form customer-edit-form" onSubmit={(event) => void updateFreePlug(event)}>
           <label>Plug name<input required maxLength={120} value={editPlugName} onChange={(event) => setEditPlugName(event.target.value)} /></label>
           <fieldset className="server-access-field wide-field"><legend>Servers · selection order is switching order</legend><div className="server-access-options">{editableFreePlugServers.filter((server) => server.protocol === "vless" || server.protocol === "vless_proxy").map((server) => <label className="server-access-option" key={server.id}><input type="checkbox" checked={editPlugServerIds.includes(server.id)} onChange={(event) => setEditPlugServerIds((current) => event.target.checked ? [...current, server.id] : current.filter((id) => id !== server.id))} /><span><strong>{server.name}</strong><small>{protocolLabel(server.protocol)}{server.active ? "" : " · Disabled"}</small></span></label>)}</div></fieldset>
-          <label>Days (descriptive metadata)<input required type="number" min="1" max="36500" value={editPlugDays} onChange={(event) => setEditPlugDays(event.target.value)} /></label>
+          <label>Days<input required type="number" min="0" max="36500" step="1" value={editPlugDays} onChange={(event) => setEditPlugDays(event.target.value)} /></label>
+          <label>Hours (0–23)<input required type="number" min="0" max="23" step="1" value={editPlugHours} onChange={(event) => setEditPlugHours(event.target.value)} /></label>
+          <label>Minutes (0–59)<input required type="number" min="0" max="59" step="1" value={editPlugMinutes} onChange={(event) => setEditPlugMinutes(event.target.value)} /></label>
+          <label>Seconds (0–59)<input required type="number" min="0" max="59" step="1" value={editPlugSeconds} onChange={(event) => setEditPlugSeconds(event.target.value)} /></label>
           <label>Data limit<input required type="number" min="0.000001" step="0.000001" value={editPlugDataGb} onChange={(event) => setEditPlugDataGb(event.target.value)} /></label><label>Unit<select value={editPlugDataUnit} onChange={(event) => setEditPlugDataUnit(event.target.value as "KB" | "MB" | "GB" | "TB")}><option>KB</option><option>MB</option><option>GB</option><option>TB</option></select></label>
           <label>Speed label<select value={editPlugSpeedTier} onChange={(event) => setEditPlugSpeedTier(event.target.value as "FAST" | "SLOW")}><option value="FAST">FAST ⚡</option><option value="SLOW">SLOW 🦥</option></select></label>
           <label className="wide-field">Note<textarea rows={3} maxLength={1000} value={editPlugNote} onChange={(event) => setEditPlugNote(event.target.value)} placeholder="Optional note shown with this plug" /></label>
-          <p className="inline-note wide-field">The speed label is descriptive only; it does not cap or guarantee bandwidth. Days and data limits are descriptive metadata. If the current server has been disabled, you can still edit the plug or choose another enabled VLESS server.</p>
+          <p className="inline-note wide-field">Zero duration components add no time; the total must be at least one second. The speed label does not cap or guarantee bandwidth. If the current server has been disabled, you can still edit the plug or choose another enabled VLESS server.</p>
           <div className="customer-edit-actions"><button type="button" className="secondary-button" onClick={() => setEditingFreePlug(null)}>Cancel</button><button type="submit" className="primary-button management-submit" disabled={busy || !editableFreePlugServers.some((server) => server.id === editPlugServerId && (server.active || server.id === editingFreePlug.serverId))}>{busy ? "Saving…" : "Save changes"}</button></div>
         </form>
       </section>

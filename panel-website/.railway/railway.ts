@@ -11,7 +11,7 @@ export default defineRailway(() => {
     },
     start: "pnpm start",
     preDeploy: "pnpm db:migrate",
-    healthcheck: "/healthz",
+    healthcheck: "/api/health",
     env: {
       NODE_ENV: "production",
       RUN_MIGRATIONS_ON_START: "false",
